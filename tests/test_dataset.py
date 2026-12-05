@@ -9,6 +9,7 @@ from aria_stt.audio import SR
 from aria_stt.dataset import (
     LengthBucketBatchSampler,
     SpeechDataset,
+    annotate_phonemes,
     collate_batch,
     load_mel_stats,
     min_ctc_frames,
@@ -102,3 +103,19 @@ def test_prepare_and_dataloader_with_silence(tmp_path: Path):
     batch = collate_batch([ds[i] for i in batches[0]])
     assert batch["wav"].shape[0] == len(batches[0])
     assert int(batch["target_lengths"].sum().item()) == batch["targets"].numel()
+
+
+def test_annotate_phonemes_with_aria(tmp_path: Path):
+    aria_src = Path("/Users/manueldona/Developer/voice/src")
+    if not (aria_src / "aria" / "phonemes.py").exists():
+        return
+    _make_fake_dataset(tmp_path, n_train=4, n_val=1)
+    prepare_dataset(tmp_path, vocab_size=48, tokenizer_mode="bpe")
+    n = annotate_phonemes(tmp_path, aria_src=aria_src)
+    assert n == 5
+    rows = [r for r in read_manifest(tmp_path) if not r.get("discarded")]
+    assert all("phonemes" in r and len(r["phonemes"]) > 0 for r in rows)
+    # "gatto" must keep geminate `tː` as a single phoneme symbol
+    gatto = next(r for r in rows if "gatto" in r["text"])
+    assert "tː" in gatto["phonemes"]
+

@@ -4,6 +4,7 @@ CLI commands (`uv run python -m aria_stt.dataset <cmd>`):
   download      Stream public Italian Parquet datasets from Hugging Face into DATA/audio/*.flac + manifest.jsonl
   import-local  Import a local manifest/audio folder (e.g. voice/data/trial) for fast Mac experiments
   prepare       Train BPE tokenizer, compute global Mel stats, validate CTC length constraints
+  phonemes      Annotate Italian phonemes on manifest.jsonl using aria-tts's MIT phonemizer (for 2-stage InterCTC)
   filter        Level-1 Teacher filter (Qwen3-ASR or Whisper) to discard noisy clips or pseudo-label
   summary       Print per-source and per-split hours, clip counts, speakers, and discard reasons
 
@@ -351,6 +352,38 @@ def prepare_dataset(
     print(f"Saved global Mel stats ({n_frames:,} frames from {len(sample)} train clips) -> {data_dir / 'mel_stats.json'}")
 
 
+def annotate_phonemes(data_dir: Path, aria_src: Path | None = None) -> int:
+    """Annotates Italian phoneme sequences on manifest.jsonl using `aria.phonemes` (from aria-tts).
+
+    Produces compact phoneme symbols (doubles kept as a single long symbol like `tː`, word boundaries
+    omitted to stay compact at 80 ms frame rate). Used for the 2-stage InterCTC ablation (layer 4 =
+    phonemes -> layers 8 & 12 = BPE orthography).
+    """
+    import sys
+
+    if aria_src is not None and str(aria_src) not in sys.path:
+        sys.path.insert(0, str(aria_src))
+    from aria.phonemes import PUNCTUATION, transcribe_sentence
+
+    rows = read_manifest(data_dir)
+    if not rows:
+        raise SystemExit(f"No rows in {data_dir / 'manifest.jsonl'}")
+
+    annotated = 0
+    for r in rows:
+        if r.get("discarded"):
+            continue
+        phs = transcribe_sentence(r["text"], auto_stress=False, normalize=False)
+        # Keep pure acoustic phonemes (base symbol + length marker for geminates; drop `|` and punctuation)
+        r["phonemes"] = [p.symbol + ("ː" if p.long else "") for p in phs if p.symbol != "|" and p.symbol not in PUNCTUATION]
+        annotated += 1
+
+    write_manifest(data_dir, rows)
+    vocab = sorted({p for r in rows if not r.get("discarded") for p in r.get("phonemes", [])})
+    print(f"Annotated phonemes on {annotated} clips ({len(vocab)} unique phoneme symbols) -> {data_dir / 'manifest.jsonl'}")
+    return annotated
+
+
 # ---------------------------------------------------------------------------
 # Level-1 Teacher Filter / Pseudo-labeling
 # ---------------------------------------------------------------------------
@@ -669,6 +702,10 @@ def main() -> None:
     p_prep.add_argument("--mode", choices=("bpe", "char"), default="bpe")
     p_prep.add_argument("--max-stats-clips", type=int, default=4000)
 
+    p_ph = sub.add_parser("phonemes", help="Annotate Italian phonemes via aria-tts (for 2-stage InterCTC ablation).")
+    p_ph.add_argument("--data", type=Path, required=True)
+    p_ph.add_argument("--aria-src", type=Path, default=None, help="Optional path to aria-tts/src if not pip-installed.")
+
     p_flt = sub.add_parser("filter", help="Level-1 Teacher filter or pseudo-labeling.")
     p_flt.add_argument("--data", type=Path, required=True)
     p_flt.add_argument("--teacher", type=str, default="openai/whisper-large-v3-turbo")
@@ -690,6 +727,8 @@ def main() -> None:
         import_local(args.src, args.out, args.name)
     elif args.cmd == "prepare":
         prepare_dataset(args.data, vocab_size=args.vocab_size, tokenizer_mode=args.mode, max_stats_clips=args.max_stats_clips)
+    elif args.cmd == "phonemes":
+        annotate_phonemes(args.data, aria_src=args.aria_src)
     elif args.cmd == "filter":
         filter_with_teacher(
             args.data,

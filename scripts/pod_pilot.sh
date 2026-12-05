@@ -15,6 +15,8 @@ PILOT_HOURS="${PILOT_HOURS:-60}"
 SOURCE_HOURS="${SOURCE_HOURS:-common_voice=25,mls=20,voxpopuli=15}"
 EPOCHS="${EPOCHS:-40}"
 VOCAB_SIZE="${VOCAB_SIZE:-512}"
+RUN_PHONEME_ABLATION="${RUN_PHONEME_ABLATION:-true}"
+ARIA_TTS_COMMIT="${ARIA_TTS_COMMIT:-ec5ba4dfa8d2060a811323d2024b03f4783923df}"
 
 cd "${REPO_DIR}"
 
@@ -24,6 +26,11 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="${HOME}/.local/bin:${PATH}"
 fi
 uv sync --group data
+
+if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
+    echo "==> 1b. Installing aria-tts phonemizer (--no-deps) for 2-stage InterCTC ablation"
+    uv pip install --no-deps -q "https://github.com/manuel-ds/aria-tts/archive/${ARIA_TTS_COMMIT}.tar.gz"
+fi
 
 echo "==> 2. Downloading balanced Italian pilot dataset -> ${DATA_DIR}"
 uv run python -m aria_stt.dataset download \
@@ -39,9 +46,13 @@ uv run python -m aria_stt.dataset prepare \
     --data "${DATA_DIR}" \
     --vocab-size "${VOCAB_SIZE}"
 
+if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
+    uv run python -m aria_stt.dataset phonemes --data "${DATA_DIR}"
+fi
+
 uv run python -m aria_stt.dataset summary --data "${DATA_DIR}"
 
-echo "==> 4. Training Aria-STT pilot (~10.9M FastConformer + Self-Conditioned InterCTC)"
+echo "==> 4. Training Aria-STT pilot baseline (pilot_v0: standard Self-Conditioned InterCTC)"
 uv run python -m aria_stt.train \
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \
@@ -55,7 +66,7 @@ uv run python -m aria_stt.train \
     --workers 4 \
     --resume
 
-echo "==> 5. Evaluating best checkpoint on held-out test splits (CPU 1 thread for RTFx)"
+echo "==> 5. Evaluating pilot_v0 on held-out test splits (CPU 1 thread for RTFx)"
 for src in common_voice mls voxpopuli fleurs; do
     uv run python -m aria_stt.eval \
         --model "${RUN_DIR}/best.safetensors" \
@@ -66,5 +77,34 @@ for src in common_voice mls voxpopuli fleurs; do
         --threads 1 \
         --report "${RUN_DIR}/eval_${src}.json" || true
 done
+
+if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
+    PH_RUN_DIR="${RUN_DIR}_phonemes"
+    echo "==> 6. Ablation A: 2-stage InterCTC (layer 4 = Aria phonemes -> layers 8 & 12 = BPE)"
+    uv run python -m aria_stt.train \
+        --data "${DATA_DIR}" \
+        --out "${PH_RUN_DIR}" \
+        --epochs "${EPOCHS}" \
+        --batch-seconds 180 \
+        --max-batch-size 32 \
+        --lr 1.5e-3 \
+        --warmup-steps 1500 \
+        --interctc-layers 4,8 \
+        --phoneme-interctc \
+        --silence-prob 0.04 \
+        --workers 4 \
+        --resume
+
+    for src in common_voice mls voxpopuli fleurs; do
+        uv run python -m aria_stt.eval \
+            --model "${PH_RUN_DIR}/best.safetensors" \
+            --data "${DATA_DIR}" \
+            --split test \
+            --source "${src}" \
+            --device cpu \
+            --threads 1 \
+            --report "${PH_RUN_DIR}/eval_${src}.json" || true
+    done
+fi
 
 echo "==> Done! Best weights and reports saved in ${RUN_DIR}"
