@@ -264,6 +264,42 @@ class AriaSTT(nn.Module):
             "hidden": x,
         }
 
+    @staticmethod
+    def _ctc_with_silence(
+        logits: torch.Tensor,
+        out_lengths: torch.Tensor,
+        targets: torch.Tensor,
+        target_lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Numerically exact CTC loss supporting empty-target silence clips (`target_len == 0`).
+
+        For speech clips (`target_len > 0`) uses standard `CTCLoss`. For pure silence/noise clips
+        (`target_len == 0`), the exact CTC negative log-likelihood is `-mean(log P(blank | frame))`
+        over valid frames, avoiding backend-specific `CTCLoss` edge cases with zero-length targets.
+        """
+        logp = F.log_softmax(logits.float(), dim=-1)  # [B, T, C]
+        bsz = logits.shape[0]
+        speech_mask = target_lengths > 0
+        total_loss = logits.new_zeros((), dtype=torch.float32)
+
+        if speech_mask.any():
+            s_logp = logp[speech_mask].transpose(0, 1)  # [T, B_s, C]
+            s_out_lens = out_lengths[speech_mask]
+            s_tgt_lens = target_lengths[speech_mask]
+            # Per-item length-normalized CTC loss keeps speech and silence scales balanced
+            per_item = nn.CTCLoss(blank=BLANK_ID, reduction="none", zero_infinity=True)(
+                s_logp, targets, s_out_lens, s_tgt_lens
+            ) / s_tgt_lens.clamp_min(1).float()
+            total_loss = total_loss + per_item.sum()
+
+        if (~speech_mask).any():
+            sil_indices = torch.where(~speech_mask)[0]
+            for b in sil_indices:
+                t_len = int(out_lengths[b].item())
+                total_loss = total_loss + (-logp[b, :t_len, BLANK_ID].mean())
+
+        return total_loss / max(bsz, 1)
+
     def compute_loss(
         self,
         mel: torch.Tensor,
@@ -280,19 +316,15 @@ class AriaSTT(nn.Module):
         out_lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
         inter_logits: list[tuple[int, torch.Tensor, bool]] = out["inter_logits"]  # type: ignore[assignment]
 
-        ctc = nn.CTCLoss(blank=BLANK_ID, reduction="mean", zero_infinity=True)
-        # CTCLoss expects [T, B, C] in float32 for numerical stability under bf16/fp16 autocast
-        main_logp = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)
-        main_loss = ctc(main_logp, targets, out_lengths, target_lengths)
+        main_loss = self._ctc_with_silence(logits, out_lengths, targets, target_lengths)
 
         aux_losses: list[torch.Tensor] = []
         for _, i_logits, is_phoneme in inter_logits:
-            i_logp = F.log_softmax(i_logits.float(), dim=-1).transpose(0, 1)
             if is_phoneme:
                 if phoneme_targets is not None and phoneme_lengths is not None:
-                    aux_losses.append(ctc(i_logp, phoneme_targets, out_lengths, phoneme_lengths))
+                    aux_losses.append(self._ctc_with_silence(i_logits, out_lengths, phoneme_targets, phoneme_lengths))
             else:
-                aux_losses.append(ctc(i_logp, targets, out_lengths, target_lengths))
+                aux_losses.append(self._ctc_with_silence(i_logits, out_lengths, targets, target_lengths))
 
         if aux_losses and inter_weight > 0.0:
             aux_mean = torch.stack(aux_losses).mean()

@@ -1,0 +1,104 @@
+"""Tests for dataset preparation, CTC length filtering, length bucketing, and silence clips."""
+
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from aria_stt.audio import SR
+from aria_stt.dataset import (
+    LengthBucketBatchSampler,
+    SpeechDataset,
+    collate_batch,
+    load_mel_stats,
+    min_ctc_frames,
+    prepare_dataset,
+    read_manifest,
+    write_manifest,
+)
+from aria_stt.text import Tokenizer
+
+
+def _make_fake_dataset(root: Path, n_train: int = 8, n_val: int = 2) -> None:
+    audio_dir = root / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(0)
+    sentences = [
+        "il gatto dorme sul divano",
+        "la casa sul mare è bella",
+        "domani piove forte in città",
+        "ci vediamo alla stazione centrale",
+    ]
+    rows = []
+    for i in range(n_train + n_val):
+        dur = 1.5 + 0.3 * (i % 4)
+        wav = (rng.standard_normal(int(dur * SR)) * 0.1).astype(np.float32)
+        rel = f"audio/clip_{i:03d}.flac"
+        sf.write(str(root / rel), wav, SR, format="FLAC", subtype="PCM_16")
+        text = sentences[i % len(sentences)]
+        rows.append(
+            {
+                "id": f"clip_{i:03d}",
+                "audio": rel,
+                "text": text,
+                "raw_text": text,
+                "seconds": round(dur, 3),
+                "speaker": f"spk_{i % 3}",
+                "source": "fake",
+                "split": "train" if i < n_train else "validation",
+            }
+        )
+    # Add one impossibly short clip (0.2s for a long text) to verify CTC length filter catches it
+    short_rel = "audio/clip_short.flac"
+    sf.write(str(root / short_rel), np.zeros(int(0.2 * SR), dtype=np.float32), SR, format="FLAC", subtype="PCM_16")
+    rows.append(
+        {
+            "id": "clip_short",
+            "audio": short_rel,
+            "text": "questa frase lunghissima non entra in due frame di uscita",
+            "raw_text": "questa frase lunghissima",
+            "seconds": 0.2,
+            "speaker": "spk_0",
+            "source": "fake",
+            "split": "train",
+        }
+    )
+    write_manifest(root, rows)
+
+
+def test_min_ctc_frames():
+    assert min_ctc_frames([]) == 0
+    assert min_ctc_frames([1, 2, 3]) == 3
+    assert min_ctc_frames([1, 2, 2, 3]) == 5  # mandatory blank between 2 and 2
+
+
+def test_prepare_and_dataloader_with_silence(tmp_path: Path):
+    _make_fake_dataset(tmp_path)
+    prepare_dataset(tmp_path, vocab_size=64, tokenizer_mode="bpe")
+
+    rows = read_manifest(tmp_path)
+    short_row = next(r for r in rows if r["id"] == "clip_short")
+    assert short_row.get("discarded") == "too_short_for_ctc"
+
+    mean, std = load_mel_stats(tmp_path)
+    assert mean.shape == (80,)
+    assert std.shape == (80,)
+    assert bool((std > 0).all())
+
+    tok = Tokenizer.load(tmp_path / "tokenizer.json")
+    # Force silence_prob=1.0 on one dataset to verify pure-silence batch creation
+    ds_sil = SpeechDataset(tmp_path, split="train", tokenizer=tok, augment=True, silence_prob=1.0)
+    batch_sil = collate_batch([ds_sil[0], ds_sil[1]])
+    assert batch_sil["targets"].numel() == 0
+    assert batch_sil["target_lengths"].tolist() == [0, 0]
+    assert batch_sil["is_silence"].all()
+
+    # Normal bucketed sampler covers every index exactly once per epoch
+    ds = SpeechDataset(tmp_path, split="train", tokenizer=tok, augment=True, silence_prob=0.0)
+    sampler = LengthBucketBatchSampler(ds.durations, max_batch_seconds=4.5, max_batch_size=4, shuffle=True)
+    batches = list(sampler)
+    seen = sorted(i for b in batches for i in b)
+    assert seen == list(range(len(ds)))
+    batch = collate_batch([ds[i] for i in batches[0]])
+    assert batch["wav"].shape[0] == len(batches[0])
+    assert int(batch["target_lengths"].sum().item()) == batch["targets"].numel()
