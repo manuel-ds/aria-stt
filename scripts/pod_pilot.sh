@@ -17,23 +17,29 @@ EPOCHS="${EPOCHS:-40}"
 VOCAB_SIZE="${VOCAB_SIZE:-512}"
 RUN_PHONEME_ABLATION="${RUN_PHONEME_ABLATION:-true}"
 ARIA_TTS_COMMIT="${ARIA_TTS_COMMIT:-ec5ba4dfa8d2060a811323d2024b03f4783923df}"
+USE_SYSTEM_PYTHON="${USE_SYSTEM_PYTHON:-false}"
 
 cd "${REPO_DIR}"
 
-echo "==> 1. Syncing Python environment (with data group)"
-if ! command -v uv >/dev/null 2>&1; then
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="${HOME}/.local/bin:${PATH}"
-fi
-uv sync --group data
-
-if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
-    echo "==> 1b. Installing aria-tts phonemizer (--no-deps) for 2-stage InterCTC ablation"
-    uv pip install --no-deps -q "https://github.com/manuel-ds/aria-tts/archive/${ARIA_TTS_COMMIT}.tar.gz"
+if [[ "${USE_SYSTEM_PYTHON}" == "true" ]]; then
+    PY=(python3)
+    echo "==> 1. Using pre-configured system Python ($(python3 --version))"
+else
+    echo "==> 1. Syncing Python environment (with data group)"
+    if ! command -v uv >/dev/null 2>&1; then
+        curl -LsSf https://astral.sh/uv/install.sh | sh
+        export PATH="${HOME}/.local/bin:${PATH}"
+    fi
+    uv sync --group data
+    if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
+        echo "==> 1b. Installing aria-tts phonemizer (--no-deps) for 2-stage InterCTC ablation"
+        uv pip install --no-deps -q "https://github.com/manuel-ds/aria-tts/archive/${ARIA_TTS_COMMIT}.tar.gz"
+    fi
+    PY=(uv run python)
 fi
 
 echo "==> 2. Downloading balanced Italian pilot dataset -> ${DATA_DIR}"
-uv run python -m aria_stt.dataset download \
+"${PY[@]}" -m aria_stt.dataset download \
     --out "${DATA_DIR}" \
     --sources common_voice,mls,voxpopuli,fleurs \
     --max-hours "${PILOT_HOURS}" \
@@ -42,18 +48,18 @@ uv run python -m aria_stt.dataset download \
     --test-hours 2.0
 
 echo "==> 3. Preparing tokenizer (BPE ${VOCAB_SIZE}) and global Mel stats"
-uv run python -m aria_stt.dataset prepare \
+"${PY[@]}" -m aria_stt.dataset prepare \
     --data "${DATA_DIR}" \
     --vocab-size "${VOCAB_SIZE}"
 
 if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
-    uv run python -m aria_stt.dataset phonemes --data "${DATA_DIR}"
+    "${PY[@]}" -m aria_stt.dataset phonemes --data "${DATA_DIR}"
 fi
 
-uv run python -m aria_stt.dataset summary --data "${DATA_DIR}"
+"${PY[@]}" -m aria_stt.dataset summary --data "${DATA_DIR}"
 
 echo "==> 4. Training Aria-STT pilot baseline (pilot_v0: standard Self-Conditioned InterCTC)"
-uv run python -m aria_stt.train \
+"${PY[@]}" -m aria_stt.train \
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \
     --epochs "${EPOCHS}" \
@@ -68,7 +74,7 @@ uv run python -m aria_stt.train \
 
 echo "==> 5. Evaluating pilot_v0 on held-out test splits (CPU 1 thread for RTFx)"
 for src in common_voice mls voxpopuli fleurs; do
-    uv run python -m aria_stt.eval \
+    "${PY[@]}" -m aria_stt.eval \
         --model "${RUN_DIR}/best.safetensors" \
         --data "${DATA_DIR}" \
         --split test \
@@ -81,7 +87,7 @@ done
 if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
     PH_RUN_DIR="${RUN_DIR}_phonemes"
     echo "==> 6. Ablation A: 2-stage InterCTC (layer 4 = Aria phonemes -> layers 8 & 12 = BPE)"
-    uv run python -m aria_stt.train \
+    "${PY[@]}" -m aria_stt.train \
         --data "${DATA_DIR}" \
         --out "${PH_RUN_DIR}" \
         --epochs "${EPOCHS}" \
@@ -96,7 +102,7 @@ if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
         --resume
 
     for src in common_voice mls voxpopuli fleurs; do
-        uv run python -m aria_stt.eval \
+        "${PY[@]}" -m aria_stt.eval \
             --model "${PH_RUN_DIR}/best.safetensors" \
             --data "${DATA_DIR}" \
             --split test \

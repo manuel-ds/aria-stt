@@ -189,8 +189,8 @@ def download_sources(
 
             print(f"[download] {src_name} ({spec['repo']} / {spec['config']} / {hf_split}) -> {target_split} (cap {cap_hours:.1f} h)")
             ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
-            # Let datasets decode MP3/OGG/FLAC reliably at 16 kHz mono
-            ds = ds.cast_column("audio", Audio(sampling_rate=SR, mono=True))
+            # Decode raw audio bytes directly via libsndfile (MP3/FLAC/OGG/WAV) so we never depend on torchcodec
+            ds = ds.cast_column("audio", Audio(decode=False))
 
             added = 0
             for idx, item in enumerate(ds):
