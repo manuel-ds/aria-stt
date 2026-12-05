@@ -1,0 +1,44 @@
+[project]
+name = "aria-stt"
+version = "0.1.0"
+description = "A tiny Italian speech-to-text model (FastConformer + InterCTC), built from scratch"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=0.30",
+    "numpy>=2.0",
+    "safetensors>=0.5",
+    "soundfile>=0.13",
+    "torch>=2.5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+notebooks = [
+    "ipykernel>=6.29",
+    "matplotlib>=3.9",
+    "nbconvert>=7.16",
+]
+data = [
+    "datasets>=3.0",
+]
+web = [
+    "onnx>=1.17",
+    "onnxruntime>=1.20",
+]
+
+[tool.uv]
+default-groups = ["dev", "notebooks"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aria_stt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
