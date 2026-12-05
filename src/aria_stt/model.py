@@ -187,7 +187,11 @@ class ConvModule(nn.Module):
 
 
 class ConformerBlock(nn.Module):
-    """Macaron-style Conformer block: 0.5*FFN -> MHSA(RoPE) -> ConvModule -> 0.5*FFN -> LayerNorm."""
+    """Pre-Norm Macaron Conformer block: 0.5*FFN -> MHSA(RoPE) -> ConvModule -> 0.5*FFN.
+
+    Every sublayer applies its own Pre-LayerNorm; omitting per-block post-norm preserves an
+    unattenuated residual highway from the final CTC head all the way to the acoustic frontend.
+    """
 
     def __init__(self, c: Config):
         super().__init__()
@@ -195,7 +199,6 @@ class ConformerBlock(nn.Module):
         self.attn = MultiHeadAttention(c.d_model, c.n_heads, c.dropout)
         self.conv = ConvModule(c.d_model, c.conv_kernel, c.dropout)
         self.ff2 = FeedForward(c.d_model, c.ff_mult, c.dropout)
-        self.norm = nn.LayerNorm(c.d_model)
 
     def forward(
         self, x: torch.Tensor, valid_mask: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -204,7 +207,7 @@ class ConformerBlock(nn.Module):
         x = x + self.attn(x, valid_mask, cos, sin)
         x = x + self.conv(x, valid_mask)
         x = x + 0.5 * self.ff2(x)
-        return self.norm(x)
+        return x
 
 
 class AriaSTT(nn.Module):
@@ -215,6 +218,7 @@ class AriaSTT(nn.Module):
         self.c = c
         self.subsampling = DepthwiseSubsampling(c.n_mels, c.d_model)
         self.blocks = nn.ModuleList([ConformerBlock(c) for _ in range(c.n_layers)])
+        self.final_norm = nn.LayerNorm(c.d_model)
         self.ctc_head = nn.Linear(c.d_model, c.vocab_size + 1)
 
         # Self-Conditioned InterCTC projections (optional 2-stage phoneme head on first InterCTC layer)
@@ -247,15 +251,17 @@ class AriaSTT(nn.Module):
         for idx, block in enumerate(self.blocks, start=1):
             x = block(x, valid_mask, cos, sin)
             if idx in self.inter_layers:
+                h_norm = self.final_norm(x)
                 if idx == self.phoneme_layer and self.phoneme_head is not None and self.phoneme_back is not None:
-                    p_logits = self.phoneme_head(x)
+                    p_logits = self.phoneme_head(h_norm)
                     inter_logits.append((idx, p_logits, True))
                     x = x + self.phoneme_back(F.softmax(p_logits, dim=-1))
                 elif self.inter_back is not None:
-                    i_logits = self.ctc_head(x)
+                    i_logits = self.ctc_head(h_norm)
                     inter_logits.append((idx, i_logits, False))
                     x = x + self.inter_back(F.softmax(i_logits, dim=-1))
 
+        x = self.final_norm(x)
         logits = self.ctc_head(x)
         return {
             "logits": logits,

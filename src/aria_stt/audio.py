@@ -253,8 +253,8 @@ def augment_waveform(
         high_hz = float(rng.uniform(3400.0, 7600.0))
         x = _bandpass_fft(x, sr, low_hz, high_hz)
 
-    # 4. Random microphone gain (-16 dB to +3 dB)
-    gain_db = float(rng.uniform(-16.0, 3.0))
+    # 4. Random microphone gain (-12 dB to +6 dB, roughly centered near clean speech)
+    gain_db = float(rng.uniform(-12.0, 6.0))
     x = x * float(10.0 ** (gain_db / 20.0))
 
     # 5. Additive background noise at random SNR (6 - 26 dB)

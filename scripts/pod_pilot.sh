@@ -47,13 +47,21 @@ echo "==> 2. Downloading balanced Italian pilot dataset -> ${DATA_DIR}"
     --val-hours 1.5 \
     --test-hours 2.0
 
-echo "==> 3. Preparing tokenizer (BPE ${VOCAB_SIZE}) and global Mel stats"
-"${PY[@]}" -m aria_stt.dataset prepare \
-    --data "${DATA_DIR}" \
-    --vocab-size "${VOCAB_SIZE}"
+if [[ ! -f "${DATA_DIR}/tokenizer.json" || ! -f "${DATA_DIR}/mel_stats.json" ]]; then
+    echo "==> 3. Preparing tokenizer (BPE ${VOCAB_SIZE}) and global Mel stats"
+    "${PY[@]}" -m aria_stt.dataset prepare \
+        --data "${DATA_DIR}" \
+        --vocab-size "${VOCAB_SIZE}"
+else
+    echo "==> 3. Reusing existing tokenizer.json & mel_stats.json in ${DATA_DIR}"
+fi
 
 if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
-    "${PY[@]}" -m aria_stt.dataset phonemes --data "${DATA_DIR}"
+    if ! grep -q '"phonemes"' "${DATA_DIR}/manifest.jsonl"; then
+        "${PY[@]}" -m aria_stt.dataset phonemes --data "${DATA_DIR}"
+    else
+        echo "==> 3b. Reusing existing phoneme annotations in ${DATA_DIR}/manifest.jsonl"
+    fi
 fi
 
 "${PY[@]}" -m aria_stt.dataset summary --data "${DATA_DIR}"
@@ -63,13 +71,14 @@ echo "==> 4. Training Aria-STT pilot baseline (pilot_v0: standard Self-Condition
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \
     --epochs "${EPOCHS}" \
-    --batch-seconds 180 \
-    --max-batch-size 32 \
-    --lr 1.5e-3 \
-    --warmup-steps 1500 \
+    --batch-seconds 240 \
+    --max-batch-size 48 \
+    --lr 1.0e-3 \
+    --warmup-steps 1000 \
+    --grad-clip 1.0 \
     --interctc-layers 4,8 \
     --silence-prob 0.04 \
-    --workers 4 \
+    --workers 10 \
     --resume
 
 echo "==> 5. Evaluating pilot_v0 on held-out test splits (CPU 1 thread for RTFx)"
@@ -91,14 +100,15 @@ if [[ "${RUN_PHONEME_ABLATION}" == "true" ]]; then
         --data "${DATA_DIR}" \
         --out "${PH_RUN_DIR}" \
         --epochs "${EPOCHS}" \
-        --batch-seconds 180 \
-        --max-batch-size 32 \
-        --lr 1.5e-3 \
-        --warmup-steps 1500 \
+        --batch-seconds 240 \
+        --max-batch-size 48 \
+        --lr 1.0e-3 \
+        --warmup-steps 1000 \
+        --grad-clip 1.0 \
         --interctc-layers 4,8 \
         --phoneme-interctc \
         --silence-prob 0.04 \
-        --workers 4 \
+        --workers 10 \
         --resume
 
     for src in common_voice mls voxpopuli fleurs; do
