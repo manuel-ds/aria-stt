@@ -188,58 +188,71 @@ def download_sources(
                 continue
 
             print(f"[download] {src_name} ({spec['repo']} / {spec['config']} / {hf_split}) -> {target_split} (cap {cap_hours:.1f} h)")
-            ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
-            # Decode raw audio bytes directly via libsndfile (MP3/FLAC/OGG/WAV) so we never depend on torchcodec
-            ds = ds.cast_column("audio", Audio(decode=False))
+            import time
 
-            added = 0
-            for idx, item in enumerate(ds):
-                if acc_sec >= cap_sec:
-                    break
-                clip_id = f"{src_name}_{target_split}_{idx:07d}"
-                if clip_id in seen_ids:
-                    continue
-                raw_text = _first_field(item, spec["text_keys"])
-                text = normalize_text(raw_text)
-                if len(text) < MIN_CHARS:
-                    continue
+            for attempt in range(6):
                 try:
-                    wav, sr = _decode_hf_audio(item["audio"])
-                except (ValueError, RuntimeError, OSError) as exc:
-                    print(f"   [warn] skipping unreadable audio {clip_id}: {exc}")
-                    continue
-                if sr != SR:
-                    wav = resample(wav, sr, SR)
-                secs = len(wav) / SR
-                if secs < MIN_SECONDS or secs > MAX_SECONDS or not np.isfinite(wav).all():
-                    continue
-                peak = float(np.abs(wav).max())
-                if peak < 1e-4:
-                    continue
+                    ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
+                    # Decode raw audio bytes directly via libsndfile (MP3/FLAC/OGG/WAV) so we never depend on torchcodec
+                    ds = ds.cast_column("audio", Audio(decode=False))
 
-                rel_audio = f"audio/{clip_id}.flac"
-                sf.write(str(out_dir / rel_audio), wav, SR, format="FLAC", subtype="PCM_16")
-                speaker = f"{src_name}:{_first_field(item, spec['speaker_keys'], default=str(idx))}"
-                row = {
-                    "id": clip_id,
-                    "audio": rel_audio,
-                    "text": text,
-                    "raw_text": raw_text,
-                    "seconds": round(secs, 3),
-                    "speaker": speaker,
-                    "source": src_name,
-                    "split": target_split,
-                }
-                rows.append(row)
-                seen_ids.add(clip_id)
-                acc_sec += secs
-                added += 1
-                if added % 500 == 0:
+                    added = 0
+                    for idx, item in enumerate(ds):
+                        if acc_sec >= cap_sec:
+                            break
+                        clip_id = f"{src_name}_{target_split}_{idx:07d}"
+                        if clip_id in seen_ids:
+                            continue
+                        raw_text = _first_field(item, spec["text_keys"])
+                        text = normalize_text(raw_text)
+                        if len(text) < MIN_CHARS:
+                            continue
+                        try:
+                            wav, sr = _decode_hf_audio(item["audio"])
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            print(f"   [warn] skipping unreadable audio {clip_id}: {exc}")
+                            continue
+                        if sr != SR:
+                            wav = resample(wav, sr, SR)
+                        secs = len(wav) / SR
+                        if secs < MIN_SECONDS or secs > MAX_SECONDS or not np.isfinite(wav).all():
+                            continue
+                        peak = float(np.abs(wav).max())
+                        if peak < 1e-4:
+                            continue
+
+                        rel_audio = f"audio/{clip_id}.flac"
+                        sf.write(str(out_dir / rel_audio), wav, SR, format="FLAC", subtype="PCM_16")
+                        speaker = f"{src_name}:{_first_field(item, spec['speaker_keys'], default=str(idx))}"
+                        row = {
+                            "id": clip_id,
+                            "audio": rel_audio,
+                            "text": text,
+                            "raw_text": raw_text,
+                            "seconds": round(secs, 3),
+                            "speaker": speaker,
+                            "source": src_name,
+                            "split": target_split,
+                        }
+                        rows.append(row)
+                        seen_ids.add(clip_id)
+                        acc_sec += secs
+                        added += 1
+                        if added % 500 == 0:
+                            write_manifest(out_dir, rows)
+                            print(f"   {src_name}/{target_split}: {added} clips ({acc_sec / 3600:.2f} h)")
+
                     write_manifest(out_dir, rows)
-                    print(f"   {src_name}/{target_split}: {added} clips ({acc_sec / 3600:.2f} h)")
-
-            write_manifest(out_dir, rows)
-            print(f"   done {src_name}/{target_split}: +{added} clips ({acc_sec / 3600:.2f} h total)")
+                    print(f"   done {src_name}/{target_split}: +{added} clips ({acc_sec / 3600:.2f} h total)")
+                    break
+                except Exception as exc:
+                    if "429" in str(exc) and attempt < 5:
+                        wait_s = 45 * (attempt + 1)
+                        write_manifest(out_dir, rows)
+                        print(f"   [rate-limit 429] sleeping {wait_s}s before retrying {src_name}/{target_split} (attempt {attempt + 1}/5)...")
+                        time.sleep(wait_s)
+                        continue
+                    raise
     return rows
 
 
