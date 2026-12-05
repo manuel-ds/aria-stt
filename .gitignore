@@ -1,0 +1,32 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Dataset, audio e checkpoint (pesanti, restano fuori da git)
+data/*
+!data/.gitkeep
+runs/
+checkpoints/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.opus
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.bin
+*.npz
+*.npy
+*.tar
+*.tar.gz
+*.zip
+
+# Materiale didattico e note di sviluppo: tenuti solo in locale, non nella storia git
+lezioni/
+docs/panoramica.md
+
