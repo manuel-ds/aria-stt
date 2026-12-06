@@ -26,6 +26,7 @@ class CTCDecoder:
         self,
         tokenizer: Tokenizer,
         lm_path: str | Path | None = None,
+        unigrams_path: str | Path | None = None,
         beam_width: int = 32,
         alpha: float = 0.5,
         beta: float = 1.0,
@@ -47,9 +48,16 @@ class CTCDecoder:
                     "Beam search with --lm requires `pyctcdecode` and `kenlm`. "
                     "Install them with: uv pip install pyctcdecode kenlm"
                 ) from exc
+            uni_file = Path(unigrams_path) if unigrams_path is not None else self.lm_path.with_name("unigrams.txt")
+            unigrams = (
+                [u.strip() for u in uni_file.read_text(encoding="utf-8").splitlines() if u.strip()]
+                if uni_file.exists()
+                else None
+            )
             self._beam_decoder = build_ctcdecoder(
                 labels=pyctc_labels(tokenizer),
                 kenlm_model_path=str(self.lm_path),
+                unigrams=unigrams,
                 alpha=alpha,
                 beta=beta,
             )

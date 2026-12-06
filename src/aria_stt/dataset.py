@@ -41,7 +41,7 @@ from aria_stt.audio import (
     resample,
 )
 from aria_stt.model import subsampled_lengths
-from aria_stt.text import Tokenizer, cer_counts, normalize_text
+from aria_stt.text import Tokenizer, cer_counts, has_digits_or_symbols, normalize_text
 
 # Verified public, non-gated Parquet-backed Italian ASR datasets on Hugging Face
 SOURCES: dict[str, dict] = {
@@ -268,6 +268,8 @@ def download_sources(
                         if clip_id in seen_ids:
                             continue
                         raw_text = _first_field(item, spec["text_keys"])
+                        if target_split != "test" and has_digits_or_symbols(raw_text):
+                            continue
                         text = normalize_text(raw_text)
                         if len(text) < MIN_CHARS:
                             continue
@@ -365,6 +367,8 @@ def download_sources(
                         if clip_id in seen_ids:
                             continue
                         raw_text = _first_field(item, spec["text_keys"])
+                        if target_split != "test" and has_digits_or_symbols(raw_text):
+                            continue
                         text = normalize_text(raw_text)
                         if len(text) < MIN_CHARS:
                             continue
@@ -376,7 +380,9 @@ def download_sources(
                         if sr != SR:
                             wav = resample(wav, sr, SR)
                         secs = len(wav) / SR
-                        if secs < MIN_SECONDS or secs > MAX_SECONDS or not np.isfinite(wav).all():
+                        if not np.isfinite(wav).all():
+                            continue
+                        if not spec.get("full_test") and (secs < MIN_SECONDS or secs > MAX_SECONDS):
                             continue
                         peak = float(np.abs(wav).max())
                         if peak < 1e-4:
@@ -481,6 +487,22 @@ def prepare_dataset(
     if not rows:
         raise SystemExit(f"No rows in {data_dir / 'manifest.jsonl'}")
 
+    # 0. Re-normalize text from raw_text (applies foreign diacritic folding) and filter digits/symbols on train/val
+    n_digits = 0
+    for r in rows:
+        raw = r.get("raw_text")
+        if raw is not None:
+            r["text"] = normalize_text(raw)
+        if r.get("discarded"):
+            continue
+        if r["split"] != "test" and raw is not None and has_digits_or_symbols(raw):
+            r["discarded"] = "digits_or_symbols"
+            n_digits += 1
+        elif len(r.get("text", "")) < MIN_CHARS:
+            r["discarded"] = "empty_text"
+    if n_digits:
+        print(f"Digits/symbols filter (train/val): {n_digits} clip(s) marked digits_or_symbols")
+
     train_rows = [r for r in rows if r["split"] == "train" and not r.get("discarded")]
     if not train_rows:
         raise SystemExit("No non-discarded train rows found.")
@@ -561,34 +583,75 @@ def annotate_phonemes(data_dir: Path, aria_src: Path | None = None) -> int:
 
 
 def export_corpus(data_dir: Path, out_path: Path, extra_yodas_texts: int = 0) -> int:
-    """Exports clean normalized train-split Italian sentences (1 per line) for 4-gram KenLM training.
+    """Exports clean normalized train-split Italian sentences (1 per line) + `unigrams.txt` for KenLM.
 
-    Strictly excludes validation/test splits to avoid any benchmark leakage, and optionally streams
-    additional CC-BY-3.0 text-only utterances from `espnet/yodas-granary` (train hash bucket only).
+    Strictly excludes validation/test splits and digit-truncated lines to avoid benchmark leakage or
+    corrupt n-grams. When `extra_yodas_texts > 0`, streams text-only Parquet columns from
+    `espnet/yodas-granary` starting past the highest already-downloaded YODAS index (no duplicates).
     """
     rows = read_manifest(data_dir)
-    lines = [r["text"] for r in rows if r["split"] == "train" and not r.get("discarded") and r.get("text")]
+    lines: list[str] = []
+    max_yodas_idx = -1
+    for r in rows:
+        if r["source"] == "yodas_granary":
+            parts = str(r.get("id", "")).rsplit("_", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                max_yodas_idx = max(max_yodas_idx, int(parts[1]))
+        if r["split"] != "train" or r.get("discarded"):
+            continue
+        raw = r.get("raw_text")
+        if raw is not None and has_digits_or_symbols(raw):
+            continue
+        txt = r.get("text", "")
+        if len(txt) >= MIN_CHARS:
+            lines.append(txt)
 
     if extra_yodas_texts > 0:
         from datasets import load_dataset
 
-        ds = load_dataset("espnet/yodas-granary", "Italian", split="asr_only", streaming=True)
-        ds = ds.remove_columns([c for c in ds.column_names if c not in ("text", "original_audio_id", "utt_id")])
+        try:
+            ds = load_dataset(
+                "espnet/yodas-granary",
+                "Italian",
+                split="asr_only",
+                streaming=True,
+                columns=["text", "original_audio_id", "utt_id", "duration"],
+            )
+        except TypeError:
+            ds = load_dataset("espnet/yodas-granary", "Italian", split="asr_only", streaming=True)
+            ds = ds.remove_columns([c for c in ds.column_names if c not in ("text", "original_audio_id", "utt_id", "duration")])
         added = 0
         for idx, item in enumerate(ds):
+            if idx <= max_yodas_idx:
+                continue
             if added >= extra_yodas_texts:
                 break
             gkey = _first_field(item, ("original_audio_id", "utt_id"), default=str(idx))
             if _hash_split(gkey) != "train":
                 continue
-            txt = normalize_text(str(item.get("text") or ""))
+            raw_txt = str(item.get("text") or "")
+            if has_digits_or_symbols(raw_txt):
+                continue
+            txt = normalize_text(raw_txt)
+            dur = float(item.get("duration") or 0.0)
+            if dur > 0.0 and not _is_clean_transcript(txt, dur):
+                continue
             if len(txt) >= MIN_CHARS:
                 lines.append(txt)
                 added += 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Exported {len(lines):,} train sentences -> {out_path}")
+
+    # Write sibling unigrams.txt for pyctcdecode (prevents -10 unk penalty on partial words)
+    word_freq: Counter[str] = Counter()
+    for line in lines:
+        word_freq.update(line.split())
+    min_freq = 2 if len(lines) > 5000 else 1
+    unigrams = [w for w, c in word_freq.most_common() if c >= min_freq]
+    uni_path = out_path.with_name("unigrams.txt")
+    uni_path.write_text("\n".join(unigrams) + "\n", encoding="utf-8")
+    print(f"Exported {len(lines):,} train sentences -> {out_path} ({len(unigrams):,} unigrams -> {uni_path})")
     return len(lines)
 
 
@@ -704,7 +767,7 @@ def print_summary(data_dir: Path) -> None:
 
 
 class SpeechDataset(Dataset):
-    """Loads FLAC/WAV clips on the fly with optional real-world mic augmentation and silence clips."""
+    """Memory-compact FLAC/WAV dataset (flat numpy arrays to avoid copy-on-write RAM bloat across workers)."""
 
     def __init__(
         self,
@@ -717,14 +780,43 @@ class SpeechDataset(Dataset):
         phoneme_vocab: dict[str, int] | None = None,
     ):
         self.data_dir = Path(data_dir)
-        self.tokenizer = tokenizer
         self.augment = augment
         self.silence_prob = silence_prob if augment else 0.0
-        self.phoneme_vocab = phoneme_vocab
+        self.has_phonemes = phoneme_vocab is not None
 
         all_rows = read_manifest(self.data_dir)
-        self.rows = [r for r in all_rows if r["split"] == split and not r.get("discarded")]
-        self.durations = [float(r["seconds"]) for r in self.rows]
+        filtered = [r for r in all_rows if r["split"] == split and not r.get("discarded")]
+        self._n = len(filtered)
+        self.durations = [float(r["seconds"]) for r in filtered]
+
+        # Store metadata in contiguous numpy buffers instead of Python dicts/lists (saves ~15-20 GB across forked workers)
+        self._ids = np.array([str(r["id"]).encode("utf-8") for r in filtered], dtype="S") if filtered else np.empty(0, dtype="S1")
+        self._audio = np.array([str(r["audio"]).encode("utf-8") for r in filtered], dtype="S") if filtered else np.empty(0, dtype="S1")
+        # Plain texts are only needed for non-augmented validation/test evaluation (omitted on augmented train to save RAM)
+        self._texts: list[str] | None = None if augment else [str(r["text"]) for r in filtered]
+
+        # Pre-tokenize BPE targets once into a flat int16 buffer + int64 offsets (removes BPE from DataLoader hot path)
+        tgt_chunks: list[int] = []
+        tgt_offsets = np.zeros(self._n + 1, dtype=np.int64)
+        for i, r in enumerate(filtered):
+            ids = tokenizer.encode(r["text"], normalize=False)
+            tgt_chunks.extend(ids)
+            tgt_offsets[i + 1] = len(tgt_chunks)
+        self._tgt_data = np.asarray(tgt_chunks, dtype=np.int16)
+        self._tgt_off = tgt_offsets
+
+        self._ph_data: np.ndarray | None = None
+        self._ph_off: np.ndarray | None = None
+        if phoneme_vocab is not None:
+            ph_chunks: list[int] = []
+            ph_offsets = np.zeros(self._n + 1, dtype=np.int64)
+            for i, r in enumerate(filtered):
+                if "phonemes" in r:
+                    p_ids = [phoneme_vocab[p] for p in r["phonemes"] if p in phoneme_vocab]
+                    ph_chunks.extend(p_ids)
+                ph_offsets[i + 1] = len(ph_chunks)
+            self._ph_data = np.asarray(ph_chunks, dtype=np.int8)
+            self._ph_off = ph_offsets
 
         self.noise_files: list[Path] = []
         if noise_dir is not None and Path(noise_dir).exists():
@@ -733,7 +825,7 @@ class SpeechDataset(Dataset):
             )
 
     def __len__(self) -> int:
-        return len(self.rows)
+        return self._n
 
     def _random_noise(self, rng: np.random.Generator) -> np.ndarray | None:
         if not self.noise_files:
@@ -762,25 +854,26 @@ class SpeechDataset(Dataset):
                 "text": "",
                 "is_silence": True,
             }
-            if self.phoneme_vocab is not None:
+            if self.has_phonemes:
                 item["phoneme_target"] = torch.empty(0, dtype=torch.long)
             return item
 
-        r = self.rows[idx]
-        wav = read_audio(self.data_dir / r["audio"], target_sr=SR)
+        rel_audio = self._audio[idx].decode("utf-8")
+        wav = read_audio(self.data_dir / rel_audio, target_sr=SR)
         if self.augment:
             wav = augment_waveform(wav, sr=SR, rng=rng, noise_clip=self._random_noise(rng))
-        target = self.tokenizer.encode(r["text"], normalize=False)
+        t0, t1 = int(self._tgt_off[idx]), int(self._tgt_off[idx + 1])
+        target = torch.from_numpy(self._tgt_data[t0:t1].astype(np.int64))
         item = {
-            "id": r["id"],
+            "id": self._ids[idx].decode("utf-8"),
             "wav": torch.from_numpy(wav),
-            "target": torch.tensor(target, dtype=torch.long),
-            "text": r["text"],
+            "target": target,
+            "text": "" if self._texts is None else self._texts[idx],
             "is_silence": False,
         }
-        if self.phoneme_vocab is not None and "phonemes" in r:
-            p_ids = [self.phoneme_vocab[p] for p in r["phonemes"] if p in self.phoneme_vocab]
-            item["phoneme_target"] = torch.tensor(p_ids, dtype=torch.long)
+        if self._ph_data is not None and self._ph_off is not None:
+            p0, p1 = int(self._ph_off[idx]), int(self._ph_off[idx + 1])
+            item["phoneme_target"] = torch.from_numpy(self._ph_data[p0:p1].astype(np.int64))
         return item
 
 

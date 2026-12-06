@@ -58,18 +58,39 @@ echo "==> 3b. Annotating Aria MIT Italian phonemes (resumable)"
 "${PY[@]}" -m aria_stt.dataset phonemes --data "${DATA_DIR}"
 "${PY[@]}" -m aria_stt.dataset summary --data "${DATA_DIR}"
 
-echo "==> 4. Training Aria-STT v1 (Pre-Norm FastConformer 10.9M + 2-stage Aria Phoneme InterCTC)"
+echo "==> 3c. Verifying 2x-upsampled (40 ms) phoneme CTC feasibility across all train sources"
+"${PY[@]}" -c "
+import torch
+from collections import Counter
+from aria_stt.dataset import read_manifest, min_ctc_frames
+from aria_stt.model import subsampled_lengths
+bad1, bad2, tot = Counter(), Counter(), Counter()
+for r in read_manifest('${DATA_DIR}'):
+    if r['split'] != 'train' or r.get('discarded'): continue
+    enc = int(subsampled_lengths(torch.tensor([round(r['seconds'] * 100) + 1])))
+    req = min_ctc_frames(r.get('phonemes', []))
+    tot[r['source']] += 1
+    bad1[r['source']] += req > enc
+    bad2[r['source']] += req > 2 * enc
+print('Impossible phoneme CTC @1x (80ms):', {s: f'{bad1[s]/tot[s]:.1%}' for s in tot})
+print('Impossible phoneme CTC @2x (40ms):', {s: f'{bad2[s]/tot[s]:.2%}' for s in tot})
+"
+
+echo "==> 4. Training Aria-STT v1 (Pre-Norm FastConformer 10.9M + 2x-upsampled Aria Phoneme InterCTC + EMA)"
 "${PY[@]}" -m aria_stt.train \
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \
     --epochs "${EPOCHS}" \
     --batch-seconds 300 \
-    --max-batch-size 64 \
+    --max-batch-size 128 \
     --lr 1.0e-3 \
     --warmup-steps 3000 \
     --grad-clip 1.0 \
     --interctc-layers 4,8 \
     --phoneme-interctc \
+    --phoneme-upsample 2 \
+    --ema-decay 0.9998 \
+    --save-every-epoch \
     --silence-prob 0.04 \
     --workers 12 \
     --resume
@@ -88,13 +109,15 @@ done
 
 if [[ "${BUILD_KENLM}" == "true" ]]; then
     echo "==> 6. Exporting CC0/CC-BY train corpus & building 4-gram KenLM"
+    mkdir -p /workspace/tmp
     CORPUS="${DATA_DIR}/kenlm_corpus.txt"
     "${PY[@]}" -m aria_stt.dataset export-corpus \
         --data "${DATA_DIR}" \
         --out "${CORPUS}" \
         --extra-yodas "${EXTRA_KENLM_TEXTS}"
+    cp "${DATA_DIR}/unigrams.txt" "${RUN_DIR}/unigrams.txt"
     if command -v lmplz >/dev/null 2>&1 && command -v build_binary >/dev/null 2>&1; then
-        lmplz -o 4 --prune 0 0 1 2 --discount_fallback < "${CORPUS}" > "${RUN_DIR}/lm_4gram.arpa"
+        lmplz -o 4 --prune 0 0 1 2 --discount_fallback -S 40% -T /workspace/tmp < "${CORPUS}" > "${RUN_DIR}/lm_4gram.arpa"
         build_binary -q 8 -b 8 trie "${RUN_DIR}/lm_4gram.arpa" "${RUN_DIR}/lm_4gram.binary"
         rm -f "${RUN_DIR}/lm_4gram.arpa"
         for src in common_voice mls voxpopuli fleurs minds14 yodas_granary; do

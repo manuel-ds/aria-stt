@@ -146,13 +146,17 @@ def test_phase3_sources_and_quality_guards(tmp_path: Path):
     assert not _is_clean_transcript("a" * 100, 2.0)  # 50 chars/sec -> impossible
     assert not _is_clean_transcript("sì sì sì sì sì", 2.0)  # 5x repeated word loop
 
-    # Incremental append_manifest + zero-leakage export_corpus
-    append_manifest(tmp_path, [{"id": "a", "text": "ciao come va", "split": "train"}])
-    append_manifest(tmp_path, [{"id": "b", "text": "test segreto", "split": "test"}])
-    append_manifest(tmp_path, [{"id": "c", "text": "scartata", "split": "train", "discarded": "too_short"}])
-    assert len(read_manifest(tmp_path)) == 3
+    # Incremental append_manifest + zero-leakage export_corpus (skips digits_or_symbols & writes unigrams.txt)
+    append_manifest(tmp_path, [{"id": "a", "text": "ciao come va", "raw_text": "Ciao come va?", "source": "cv", "split": "train"}])
+    append_manifest(tmp_path, [{"id": "d", "text": "nel vero", "raw_text": "Nel 2004 vero", "source": "cv", "split": "train"}])
+    append_manifest(tmp_path, [{"id": "b", "text": "test segreto", "raw_text": "Test segreto", "source": "cv", "split": "test"}])
+    append_manifest(tmp_path, [{"id": "c", "text": "scartata", "raw_text": "scartata", "source": "cv", "split": "train", "discarded": "too_short"}])
+    assert len(read_manifest(tmp_path)) == 4
     corpus_file = tmp_path / "corpus.txt"
     n = export_corpus(tmp_path, corpus_file)
     assert n == 1
     assert corpus_file.read_text(encoding="utf-8").strip() == "ciao come va"
+    uni_file = tmp_path / "unigrams.txt"
+    assert uni_file.exists()
+    assert set(uni_file.read_text(encoding="utf-8").splitlines()) == {"ciao", "come", "va"}
 

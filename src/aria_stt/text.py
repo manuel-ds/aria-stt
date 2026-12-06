@@ -20,13 +20,34 @@ BLANK_TOKEN = "<blank>"
 WORD_PREFIX = "▁"
 
 _APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "`": "'", "´": "'", "ʼ": "'"})
+_SPECIAL_LATIN = str.maketrans({"ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "đ": "d", "ł": "l"})
+_ITALIAN_ACCENTS = frozenset("àèéìíîòóùú")
+_DIGITS_OR_SYMBOLS_RE = re.compile(r"[0-9%€$£&@+=/°#]")
 _KEEP_RE = re.compile(r"[^a-zàèéìíîòóùú' ]+")
 _SPACES_RE = re.compile(r"\s+")
 
 
+def has_digits_or_symbols(raw_text: str) -> bool:
+    """Returns True if raw_text contains digits or spoken symbols that normalize_text would silently drop."""
+    return bool(_DIGITS_OR_SYMBOLS_RE.search(raw_text))
+
+
+def _fold_foreign_diacritics(s: str) -> str:
+    """Folds non-Italian accented letters (e.g. ü->u, ö->o, ñ->n, ã->a) while preserving Italian accents."""
+    out: list[str] = []
+    for ch in s:
+        if ch.isascii() or ch in _ITALIAN_ACCENTS:
+            out.append(ch)
+        else:
+            decomp = unicodedata.normalize("NFKD", ch)
+            out.append("".join(c for c in decomp if not unicodedata.combining(c)))
+    return "".join(out)
+
+
 def normalize_text(text: str) -> str:
-    """Normalizes Italian text for v0 ASR (lowercase, Italian accents, clean apostrophes/spaces)."""
-    s = unicodedata.normalize("NFC", text).lower().translate(_APOSTROPHES)
+    """Normalizes Italian text for ASR (lowercase, Italian accents, foreign diacritic folding, clean spaces)."""
+    s = unicodedata.normalize("NFC", text).lower().translate(_APOSTROPHES).translate(_SPECIAL_LATIN)
+    s = _fold_foreign_diacritics(s)
     s = _KEEP_RE.sub(" ", s)
     # Remove stray leading/trailing apostrophes around spaces, keeping elisions like l'acqua, po'
     s = re.sub(r"(^|\s)'+", r"\1", s)

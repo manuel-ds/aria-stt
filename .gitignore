@@ -29,4 +29,5 @@ checkpoints/
 # Materiale didattico e note di sviluppo: tenuti solo in locale, non nella storia git
 lezioni/
 docs/panoramica.md
+docs/report_neon.md
 

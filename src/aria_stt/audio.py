@@ -151,15 +151,15 @@ class LogMelSpectrogram(nn.Module):
 
 
 class SpecAugment(nn.Module):
-    """Time and frequency masking on log-Mel spectrograms (active only during training)."""
+    """Vectorized time and frequency masking on log-Mel spectrograms (Conformer-S / NeMo policy)."""
 
     def __init__(
         self,
-        num_time_masks: int = 2,
-        max_time_ratio: float = 0.08,
-        max_time_frames: int = 40,
+        num_time_masks: int = 10,
+        max_time_ratio: float = 0.05,
+        max_time_frames: int = 100,
         num_freq_masks: int = 2,
-        max_freq_bins: int = 12,
+        max_freq_bins: int = 27,
     ):
         super().__init__()
         self.num_time_masks = num_time_masks
@@ -171,23 +171,31 @@ class SpecAugment(nn.Module):
     def forward(self, mel: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         if not self.training:
             return mel
+        bsz, t_max, n_mels = mel.shape
+        device = mel.device
         out = mel.clone()
-        bsz, _, n_mels = out.shape
-        for b in range(bsz):
-            t_len = int(lengths[b].item())
-            if t_len <= 1:
-                continue
-            max_t = min(self.max_time_frames, max(1, int(t_len * self.max_time_ratio)))
-            for _ in range(self.num_time_masks):
-                w = int(torch.randint(0, max_t + 1, (1,)).item())
-                if w > 0 and t_len > w:
-                    t0 = int(torch.randint(0, t_len - w + 1, (1,)).item())
-                    out[b, t0 : t0 + w, :] = 0.0
-            for _ in range(self.num_freq_masks):
-                f = int(torch.randint(0, self.max_freq_bins + 1, (1,)).item())
-                if f > 0 and n_mels > f:
-                    f0 = int(torch.randint(0, n_mels - f + 1, (1,)).item())
-                    out[b, :t_len, f0 : f0 + f] = 0.0
+
+        if self.num_time_masks > 0 and t_max > 1:
+            max_w = (lengths.float() * self.max_time_ratio).clamp(min=1.0, max=float(self.max_time_frames))
+            # Sample [B, M] widths and start positions entirely on-device (zero CPU-GPU syncs)
+            widths = (torch.rand(bsz, self.num_time_masks, device=device) * (max_w.unsqueeze(1) + 1.0)).long()
+            max_start = (lengths.unsqueeze(1) - widths).clamp_min(1)
+            starts = (torch.rand(bsz, self.num_time_masks, device=device) * max_start.float()).long()
+            ends = starts + widths
+            t_grid = torch.arange(t_max, device=device)[None, None, :]  # [1, 1, T]
+            t_mask = ((t_grid >= starts.unsqueeze(-1)) & (t_grid < ends.unsqueeze(-1))).any(dim=1)  # [B, T]
+            out = out.masked_fill(t_mask.unsqueeze(-1), 0.0)
+
+        if self.num_freq_masks > 0 and n_mels > 1:
+            f_cap = min(self.max_freq_bins, n_mels - 1)
+            f_widths = torch.randint(0, f_cap + 1, (bsz, self.num_freq_masks), device=device)
+            f_max_start = (n_mels - f_widths).clamp_min(1)
+            f_starts = (torch.rand(bsz, self.num_freq_masks, device=device) * f_max_start.float()).long()
+            f_ends = f_starts + f_widths
+            f_grid = torch.arange(n_mels, device=device)[None, None, :]  # [1, 1, F]
+            f_mask = ((f_grid >= f_starts.unsqueeze(-1)) & (f_grid < f_ends.unsqueeze(-1))).any(dim=1)  # [B, F]
+            out = out.masked_fill(f_mask.unsqueeze(1), 0.0)
+
         return out
 
 

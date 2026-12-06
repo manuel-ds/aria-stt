@@ -9,6 +9,7 @@ from aria_stt.text import (
     corpus_cer,
     corpus_wer,
     edit_ops,
+    has_digits_or_symbols,
     normalize_text,
     wer_counts,
 )
@@ -18,6 +19,13 @@ def test_normalize_italian_text():
     assert normalize_text("Ci vediamo domani, all'8:00? Sì!") == "ci vediamo domani all' sì"
     assert normalize_text("  L’acqua  è  un po’ fredda... ") == "l'acqua è un po' fredda"
     assert normalize_text("Perché non vieni — subito?") == "perché non vieni subito"
+    # P1-4: foreign diacritics fold cleanly instead of splitting words, while Italian accents stay intact
+    assert normalize_text("Müller, Gödel e Peña a São Paulo") == "muller godel e pena a sao paulo"
+    assert normalize_text("Straße, œuvre, Øresund, così è più bello") == "strasse oeuvre oresund così è più bello"
+    # P0-2: digit/symbol detector flags truncated-if-normalized utterances
+    assert has_digits_or_symbols("Nel 2004 al 15%")
+    assert has_digits_or_symbols("Costa 20€")
+    assert not has_digits_or_symbols("Ci vediamo domani alle otto, perché no?")
 
 
 def test_wer_and_cer_exact():

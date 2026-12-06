@@ -83,6 +83,40 @@ def test_two_stage_phoneme_interctc_and_save_load(tmp_path: Path):
     assert torch.allclose(a, b, atol=1e-6)
 
 
+def test_phoneme_upsample_2x_and_legacy_config_compat():
+    # Legacy best.json without `phoneme_upsample` must still load with default 1
+    legacy = Config.from_dict({"vocab_size": 512, "phoneme_vocab_size": 51})
+    assert legacy.phoneme_upsample == 1
+
+    cfg = Config(
+        vocab_size=64,
+        d_model=64,
+        n_layers=6,
+        n_heads=4,
+        interctc_layers=(2, 4),
+        phoneme_vocab_size=35,
+        phoneme_upsample=2,
+    )
+    model = AriaSTT(cfg)
+    mel = torch.randn(2, 160, cfg.n_mels)
+    mel_lens = torch.tensor([160, 120])
+    out = model(mel, mel_lens)
+    t_out = out["logits"].shape[1]
+    _, p_logits, is_ph = out["inter_logits"][0]
+    assert is_ph is True
+    assert p_logits.shape == (2, 2 * t_out, 36)
+
+    # 30 phonemes fit comfortably in 2 * 20 = 40 upsampled frames (impossible at 1x = 20 frames!)
+    targets = torch.tensor([1, 5, 8, 3, 2, 7], dtype=torch.long)
+    target_lens = torch.tensor([3, 3], dtype=torch.long)
+    ph_targets = torch.arange(1, 31, dtype=torch.long).repeat(2)
+    ph_lens = torch.tensor([30, 30], dtype=torch.long)
+    loss, metrics = model.compute_loss(mel, mel_lens, targets, target_lens, ph_targets, ph_lens)
+    assert torch.isfinite(loss)
+    assert metrics["inter_ctc"] > 0.0
+    loss.backward()
+
+
 def test_ctc_overfit_sanity():
     """Tiny FastConformer + Self-Conditioned InterCTC must overfit 2 synthetic patterns to exact decode."""
     torch.manual_seed(0)

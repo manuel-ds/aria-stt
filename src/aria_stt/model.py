@@ -35,6 +35,7 @@ class Config:
     dropout: float = 0.1
     interctc_layers: tuple[int, ...] = (4, 8)  # 1-indexed layers with Self-Conditioned InterCTC
     phoneme_vocab_size: int = 0  # >0: first InterCTC layer predicts phonemes (2-stage ablation)
+    phoneme_upsample: int = 1  # >1: temporal upsample factor (e.g. 2 -> 40 ms) for phoneme InterCTC head
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -224,9 +225,10 @@ class AriaSTT(nn.Module):
         # Self-Conditioned InterCTC projections (optional 2-stage phoneme head on first InterCTC layer)
         self.inter_layers = tuple(l for l in c.interctc_layers if 1 <= l < c.n_layers)
         if c.phoneme_vocab_size > 0 and self.inter_layers:
+            k = max(1, int(c.phoneme_upsample))
             self.phoneme_layer = self.inter_layers[0]
-            self.phoneme_head = nn.Linear(c.d_model, c.phoneme_vocab_size + 1)
-            self.phoneme_back = nn.Linear(c.phoneme_vocab_size + 1, c.d_model)
+            self.phoneme_head = nn.Linear(c.d_model, k * (c.phoneme_vocab_size + 1))
+            self.phoneme_back = nn.Linear(k * (c.phoneme_vocab_size + 1), c.d_model)
         else:
             self.phoneme_layer = -1
             self.phoneme_head = None
@@ -253,9 +255,10 @@ class AriaSTT(nn.Module):
             if idx in self.inter_layers:
                 h_norm = self.final_norm(x)
                 if idx == self.phoneme_layer and self.phoneme_head is not None and self.phoneme_back is not None:
-                    p_logits = self.phoneme_head(h_norm)
+                    k = max(1, int(self.c.phoneme_upsample))
+                    p_logits = self.phoneme_head(h_norm).reshape(_bsz, t_out * k, self.c.phoneme_vocab_size + 1)
                     inter_logits.append((idx, p_logits, True))
-                    x = x + self.phoneme_back(F.softmax(p_logits, dim=-1))
+                    x = x + self.phoneme_back(F.softmax(p_logits, dim=-1).reshape(_bsz, t_out, -1))
                 elif self.inter_back is not None:
                     i_logits = self.ctc_head(h_norm)
                     inter_logits.append((idx, i_logits, False))
@@ -328,7 +331,8 @@ class AriaSTT(nn.Module):
         for _, i_logits, is_phoneme in inter_logits:
             if is_phoneme:
                 if phoneme_targets is not None and phoneme_lengths is not None:
-                    aux_losses.append(self._ctc_with_silence(i_logits, out_lengths, phoneme_targets, phoneme_lengths))
+                    p_lens = out_lengths * max(1, int(self.c.phoneme_upsample))
+                    aux_losses.append(self._ctc_with_silence(i_logits, p_lens, phoneme_targets, phoneme_lengths))
             else:
                 aux_losses.append(self._ctc_with_silence(i_logits, out_lengths, targets, target_lengths))
 
@@ -356,13 +360,16 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def save_model(model: AriaSTT, path: str | Path) -> None:
+def save_model(model: AriaSTT, path: str | Path, dtype: torch.dtype | None = None) -> None:
     """Saves weights as .safetensors and architecture config as sibling .json."""
     from safetensors.torch import save_file
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    weights = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    weights = {
+        k: (v.detach().to(dtype=dtype) if dtype is not None and v.is_floating_point() else v.detach()).cpu().contiguous()
+        for k, v in model.state_dict().items()
+    }
     save_file(weights, str(path))
     path.with_suffix(".json").write_text(json.dumps(model.c.to_dict(), indent=1), encoding="utf-8")
 

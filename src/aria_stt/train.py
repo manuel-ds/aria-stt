@@ -14,6 +14,7 @@ Saves inside `--out`:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import shutil
@@ -70,8 +71,12 @@ def evaluate_split(
 
         mel, mel_lens = mel_fn(wav, wav_lens)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            loss, _ = model.compute_loss(mel, mel_lens, targets, target_lens, inter_weight=0.0)
-            preds = model.transcribe_greedy(mel, mel_lens, tokenizer)
+            out = model(mel, mel_lens)
+            logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
+            out_lens: torch.Tensor = out["lengths"]  # type: ignore[assignment]
+            loss = model._ctc_with_silence(logits, out_lens, targets, target_lens)
+            pred_ids = logits.argmax(dim=-1)
+        preds = [tokenizer.ctc_collapse(pred_ids[b, : int(out_lens[b].item())].tolist()) for b in range(pred_ids.shape[0])]
         total_loss += float(loss.item())
         n_batches += 1
         refs.extend(batch["texts"])
@@ -140,13 +145,16 @@ def train(args: argparse.Namespace) -> Path:
         num_workers=args.workers,
         collate_fn=collate_batch,
         pin_memory=pin,
+        persistent_workers=args.workers > 0,
     )
+    val_workers = min(args.workers, 2)
     val_loader = DataLoader(
         val_ds,
         batch_sampler=val_sampler,
-        num_workers=min(args.workers, 2),
+        num_workers=val_workers,
         collate_fn=collate_batch,
         pin_memory=pin,
+        persistent_workers=val_workers > 0,
     )
 
     inter_layers = tuple(int(x) for x in args.interctc_layers.split(",") if x.strip())
@@ -159,8 +167,13 @@ def train(args: argparse.Namespace) -> Path:
         dropout=args.dropout,
         interctc_layers=inter_layers,
         phoneme_vocab_size=len(phoneme_vocab) if phoneme_vocab else 0,
+        phoneme_upsample=args.phoneme_upsample if phoneme_vocab else 1,
     )
     model = AriaSTT(cfg).to(device)
+    ema_model: AriaSTT | None = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
+    if ema_model is not None:
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
     mel_fn = LogMelSpectrogram().to(device)
     mel_fn.set_stats(mel_mean, mel_std)
     spec_aug = SpecAugment().to(device)
@@ -179,6 +192,8 @@ def train(args: argparse.Namespace) -> Path:
     if args.resume and last_ckpt.exists():
         saved = torch.load(last_ckpt, map_location=device, weights_only=False)
         model.load_state_dict(saved["model"])
+        if ema_model is not None and "ema_model" in saved:
+            ema_model.load_state_dict(saved["ema_model"])
         optimizer.load_state_dict(saved["optimizer"])
         start_epoch = int(saved["epoch"]) + 1
         global_step = int(saved["global_step"])
@@ -206,6 +221,7 @@ def train(args: argparse.Namespace) -> Path:
 
         ep_loss = ep_ctc = ep_inter = 0.0
         n_batches = 0
+        n_steps_ep = len(train_loader)
 
         for step_in_ep, batch in enumerate(train_loader, start=1):
             wav = batch["wav"].to(device, non_blocking=True)
@@ -238,7 +254,7 @@ def train(args: argparse.Namespace) -> Path:
             ep_inter += m["inter_ctc"]
             n_batches += 1
 
-            if step_in_ep % args.grad_accum == 0 or step_in_ep == len(train_loader):
+            if step_in_ep % args.grad_accum == 0 or step_in_ep == n_steps_ep:
                 lr = _cosine_lr(global_step, total_steps, warmup_steps, args.lr, args.min_lr)
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr
@@ -246,8 +262,17 @@ def train(args: argparse.Namespace) -> Path:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+                if ema_model is not None:
+                    # Warmup-adjusted EMA decay stays responsive early and smooths late steps
+                    d = min(args.ema_decay, (1.0 + global_step) / (10.0 + global_step))
+                    with torch.no_grad():
+                        for pe, pm in zip(ema_model.parameters(), model.parameters()):
+                            pe.lerp_(pm, 1.0 - d)
+                        for be, bm in zip(ema_model.buffers(), model.buffers()):
+                            be.copy_(bm)
 
-        val = evaluate_split(model, mel_fn, val_loader, tokenizer, device, use_bf16=use_bf16)
+        eval_target = ema_model if ema_model is not None else model
+        val = evaluate_split(eval_target, mel_fn, val_loader, tokenizer, device, use_bf16=use_bf16)
         elapsed = time.perf_counter() - t0
         cur_lr = optimizer.param_groups[0]["lr"]
 
@@ -269,19 +294,22 @@ def train(args: argparse.Namespace) -> Path:
         is_best = val["wer"] < best_wer
         if is_best:
             best_wer = val["wer"]
-            save_model(model, out_dir / "best.safetensors")
+            save_model(eval_target, out_dir / "best.safetensors")
 
-        torch.save(
-            {
-                "epoch": epoch,
-                "global_step": global_step,
-                "best_wer": best_wer,
-                "config": cfg.to_dict(),
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-            },
-            last_ckpt,
-        )
+        if args.save_every_epoch:
+            save_model(eval_target, out_dir / f"epoch_{epoch:02d}.safetensors", dtype=torch.bfloat16)
+
+        ckpt_state: dict[str, object] = {
+            "epoch": epoch,
+            "global_step": global_step,
+            "best_wer": best_wer,
+            "config": cfg.to_dict(),
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+        }
+        if ema_model is not None:
+            ckpt_state["ema_model"] = ema_model.state_dict()
+        torch.save(ckpt_state, last_ckpt)
 
         star = " *" if is_best else ""
         print(
@@ -321,6 +349,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--interctc-layers", type=str, default="4,8")
     p.add_argument("--phoneme-interctc", action="store_true")
+    p.add_argument("--phoneme-upsample", type=int, default=1, help="Temporal upsample for layer-4 phoneme head (e.g. 2 -> 40ms).")
+    p.add_argument("--ema-decay", type=float, default=0.0, help="EMA weight decay (e.g. 0.9998); 0 disables EMA.")
+    p.add_argument("--save-every-epoch", action="store_true", help="Save bf16 epoch_NN.safetensors for post-hoc averaging.")
     p.add_argument("--silence-prob", type=float, default=0.04)
     p.add_argument("--no-mic-aug", action="store_true")
     p.add_argument("--no-spec-aug", action="store_true")
