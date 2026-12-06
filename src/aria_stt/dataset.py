@@ -18,10 +18,12 @@ Dataset directory layout:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import itertools
 import json
 import random
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -71,6 +73,26 @@ SOURCES: dict[str, dict] = {
         "splits": {"test": "test"},
         "text_keys": ("transcription", "raw_transcription", "text"),
         "speaker_keys": ("id",),
+        "full_test": True,
+    },
+    "minds14": {
+        "repo": "PolyAI/minds14",
+        "config": "it-IT",
+        # MInDS-14 (CC-BY-4.0, 8 kHz phone-like spontaneous Italian) is strictly held out for test!
+        "splits": {"test": "train"},
+        "text_keys": ("transcription", "text"),
+        "speaker_keys": ("path",),
+        "full_test": True,
+    },
+    "yodas_granary": {
+        "repo": "espnet/yodas-granary",
+        "config": "Italian",
+        # Single CC-BY-3.0 YouTube/podcast split deterministically partitioned by original_audio_id (zero video leakage)
+        "splits": {"train": "asr_only", "validation": "asr_only", "test": "asr_only"},
+        "single_pass_split": "asr_only",
+        "text_keys": ("text",),
+        "speaker_keys": ("original_audio_id", "utt_id"),
+        "quality_guard": True,
     },
 }
 
@@ -97,6 +119,43 @@ def write_manifest(data_dir: str | Path, rows: list[dict]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def append_manifest(data_dir: str | Path, new_rows: list[dict]) -> None:
+    """O(1) incremental append used during large streaming downloads (hundreds of thousands of clips)."""
+    if not new_rows:
+        return
+    path = Path(data_dir) / "manifest.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for row in new_rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _hash_split(group_key: str) -> str:
+    """Deterministically assigns a speaker/video ID to test (1%), validation (1%), or train (98%)."""
+    bucket = int.from_bytes(hashlib.md5(group_key.encode("utf-8")).digest()[:4], "little") % 1000
+    if bucket < 10:
+        return "test"
+    if bucket < 20:
+        return "validation"
+    return "train"
+
+
+def _is_clean_transcript(text: str, secs: float) -> bool:
+    """Cheap sanity filter for in-the-wild YouTube clips (bad speaking rate or looping hallucinations)."""
+    if len(text) < MIN_CHARS or secs <= 0.0:
+        return False
+    cps = len(text) / secs
+    if cps < 3.0 or cps > 26.0:
+        return False
+    words = text.split()
+    run = 1
+    for prev, cur in itertools.pairwise(words):
+        run = run + 1 if cur == prev else 1
+        if run >= 4:
+            return False
+    return True
 
 
 def save_mel_stats(data_dir: str | Path, mean: torch.Tensor, std: torch.Tensor) -> None:
@@ -168,13 +227,115 @@ def download_sources(
         if src_name not in SOURCES:
             raise ValueError(f"Unknown source {src_name!r}; choose from {sorted(SOURCES)}")
         spec = SOURCES[src_name]
+
+        # Single-pass deterministic video-grouped split (e.g. yodas_granary has one `asr_only` HF split)
+        if "single_pass_split" in spec:
+            hf_split = spec["single_pass_split"]
+            caps = {
+                "train": train_hours_per_source.get(src_name, 0.0) * 3600.0,
+                "validation": val_hours_per_source * 3600.0,
+                "test": test_hours_per_source * 3600.0,
+            }
+            acc = {
+                sp: sum(r["seconds"] for r in rows if r["source"] == src_name and r["split"] == sp and not r.get("discarded"))
+                for sp in ("train", "validation", "test")
+            }
+            if all(acc[sp] >= caps[sp] for sp in caps):
+                print(
+                    f"[skip] {src_name}: already have "
+                    + ", ".join(f"{sp}={acc[sp] / 3600:.2f}h" for sp in ("train", "validation", "test"))
+                )
+                continue
+
+            print(
+                f"[download] {src_name} ({spec['repo']} / {spec['config']} / {hf_split}) -> "
+                f"train={caps['train'] / 3600:.1f}h val={caps['validation'] / 3600:.1f}h test={caps['test'] / 3600:.1f}h"
+            )
+            for attempt in range(6):
+                pending: list[dict] = []
+                try:
+                    ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
+                    ds = ds.cast_column("audio", Audio(decode=False))
+                    added = 0
+                    for idx, item in enumerate(ds):
+                        if all(acc[sp] >= caps[sp] for sp in caps):
+                            break
+                        group_key = _first_field(item, spec["speaker_keys"], default=str(idx))
+                        target_split = _hash_split(group_key)
+                        if acc[target_split] >= caps[target_split]:
+                            continue
+                        clip_id = f"{src_name}_{target_split}_{idx:07d}"
+                        if clip_id in seen_ids:
+                            continue
+                        raw_text = _first_field(item, spec["text_keys"])
+                        text = normalize_text(raw_text)
+                        if len(text) < MIN_CHARS:
+                            continue
+                        dur_hint = item.get("duration")
+                        if dur_hint is not None and (float(dur_hint) < MIN_SECONDS or float(dur_hint) > MAX_SECONDS):
+                            continue
+                        try:
+                            wav, sr = _decode_hf_audio(item["audio"])
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            print(f"   [warn] skipping unreadable audio {clip_id}: {exc}")
+                            continue
+                        if sr != SR:
+                            wav = resample(wav, sr, SR)
+                        secs = len(wav) / SR
+                        if secs < MIN_SECONDS or secs > MAX_SECONDS or not np.isfinite(wav).all():
+                            continue
+                        if spec.get("quality_guard") and not _is_clean_transcript(text, secs):
+                            continue
+                        if float(np.abs(wav).max()) < 1e-4:
+                            continue
+
+                        rel_audio = f"audio/{clip_id}.flac"
+                        sf.write(str(out_dir / rel_audio), wav, SR, format="FLAC", subtype="PCM_16")
+                        row = {
+                            "id": clip_id,
+                            "audio": rel_audio,
+                            "text": text,
+                            "raw_text": raw_text,
+                            "seconds": round(secs, 3),
+                            "speaker": f"{src_name}:{group_key}",
+                            "source": src_name,
+                            "split": target_split,
+                        }
+                        rows.append(row)
+                        pending.append(row)
+                        seen_ids.add(clip_id)
+                        acc[target_split] += secs
+                        added += 1
+                        if len(pending) >= 500:
+                            append_manifest(out_dir, pending)
+                            pending.clear()
+                            print(
+                                f"   {src_name}: +{added} clips "
+                                f"(tr={acc['train'] / 3600:.2f}h va={acc['validation'] / 3600:.2f}h te={acc['test'] / 3600:.2f}h)"
+                            )
+                    append_manifest(out_dir, pending)
+                    print(
+                        f"   done {src_name}: +{added} clips "
+                        f"(tr={acc['train'] / 3600:.2f}h va={acc['validation'] / 3600:.2f}h te={acc['test'] / 3600:.2f}h)"
+                    )
+                    break
+                except Exception as exc:
+                    append_manifest(out_dir, pending)
+                    if "429" in str(exc) and attempt < 5:
+                        wait_s = 45 * (attempt + 1)
+                        print(f"   [rate-limit 429] sleeping {wait_s}s before retrying {src_name} (attempt {attempt + 1}/5)...")
+                        time.sleep(wait_s)
+                        continue
+                    raise
+            continue
+
         for target_split, hf_split in spec["splits"].items():
             if target_split == "train":
                 cap_hours = train_hours_per_source.get(src_name, 0.0)
             elif target_split == "validation":
                 cap_hours = val_hours_per_source
             else:
-                cap_hours = test_hours_per_source if src_name != "fleurs" else 999.0
+                cap_hours = 999.0 if spec.get("full_test") else test_hours_per_source
             if cap_hours <= 0:
                 continue
 
@@ -188,9 +349,9 @@ def download_sources(
                 continue
 
             print(f"[download] {src_name} ({spec['repo']} / {spec['config']} / {hf_split}) -> {target_split} (cap {cap_hours:.1f} h)")
-            import time
 
             for attempt in range(6):
+                pending = []
                 try:
                     ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
                     # Decode raw audio bytes directly via libsndfile (MP3/FLAC/OGG/WAV) so we never depend on torchcodec
@@ -235,20 +396,22 @@ def download_sources(
                             "split": target_split,
                         }
                         rows.append(row)
+                        pending.append(row)
                         seen_ids.add(clip_id)
                         acc_sec += secs
                         added += 1
-                        if added % 500 == 0:
-                            write_manifest(out_dir, rows)
+                        if len(pending) >= 500:
+                            append_manifest(out_dir, pending)
+                            pending.clear()
                             print(f"   {src_name}/{target_split}: {added} clips ({acc_sec / 3600:.2f} h)")
 
-                    write_manifest(out_dir, rows)
+                    append_manifest(out_dir, pending)
                     print(f"   done {src_name}/{target_split}: +{added} clips ({acc_sec / 3600:.2f} h total)")
                     break
                 except Exception as exc:
+                    append_manifest(out_dir, pending)
                     if "429" in str(exc) and attempt < 5:
                         wait_s = 45 * (attempt + 1)
-                        write_manifest(out_dir, rows)
                         print(f"   [rate-limit 429] sleeping {wait_s}s before retrying {src_name}/{target_split} (attempt {attempt + 1}/5)...")
                         time.sleep(wait_s)
                         continue
@@ -384,7 +547,7 @@ def annotate_phonemes(data_dir: Path, aria_src: Path | None = None) -> int:
 
     annotated = 0
     for r in rows:
-        if r.get("discarded"):
+        if r.get("discarded") or "phonemes" in r:
             continue
         phs = transcribe_sentence(r["text"], auto_stress=False, normalize=False)
         # Keep pure acoustic phonemes (base symbol + length marker for geminates; drop `|` and punctuation)
@@ -395,6 +558,38 @@ def annotate_phonemes(data_dir: Path, aria_src: Path | None = None) -> int:
     vocab = sorted({p for r in rows if not r.get("discarded") for p in r.get("phonemes", [])})
     print(f"Annotated phonemes on {annotated} clips ({len(vocab)} unique phoneme symbols) -> {data_dir / 'manifest.jsonl'}")
     return annotated
+
+
+def export_corpus(data_dir: Path, out_path: Path, extra_yodas_texts: int = 0) -> int:
+    """Exports clean normalized train-split Italian sentences (1 per line) for 4-gram KenLM training.
+
+    Strictly excludes validation/test splits to avoid any benchmark leakage, and optionally streams
+    additional CC-BY-3.0 text-only utterances from `espnet/yodas-granary` (train hash bucket only).
+    """
+    rows = read_manifest(data_dir)
+    lines = [r["text"] for r in rows if r["split"] == "train" and not r.get("discarded") and r.get("text")]
+
+    if extra_yodas_texts > 0:
+        from datasets import load_dataset
+
+        ds = load_dataset("espnet/yodas-granary", "Italian", split="asr_only", streaming=True)
+        ds = ds.remove_columns([c for c in ds.column_names if c not in ("text", "original_audio_id", "utt_id")])
+        added = 0
+        for idx, item in enumerate(ds):
+            if added >= extra_yodas_texts:
+                break
+            gkey = _first_field(item, ("original_audio_id", "utt_id"), default=str(idx))
+            if _hash_split(gkey) != "train":
+                continue
+            txt = normalize_text(str(item.get("text") or ""))
+            if len(txt) >= MIN_CHARS:
+                lines.append(txt)
+                added += 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Exported {len(lines):,} train sentences -> {out_path}")
+    return len(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -731,6 +926,11 @@ def main() -> None:
     p_sum = sub.add_parser("summary", help="Print dataset summary table.")
     p_sum.add_argument("--data", type=Path, required=True)
 
+    p_exp = sub.add_parser("export-corpus", help="Export clean train texts for 4-gram KenLM training (zero test leakage).")
+    p_exp.add_argument("--data", type=Path, required=True)
+    p_exp.add_argument("--out", type=Path, required=True)
+    p_exp.add_argument("--extra-yodas", type=int, default=0, help="Optional extra CC-BY YODAS-Granary train texts (text-only).")
+
     args = parser.parse_args()
     if args.cmd == "download":
         sources = [s.strip() for s in args.sources.split(",") if s.strip()]
@@ -754,6 +954,8 @@ def main() -> None:
         )
     elif args.cmd == "summary":
         print_summary(args.data)
+    elif args.cmd == "export-corpus":
+        export_corpus(args.data, args.out, extra_yodas_texts=args.extra_yodas)
 
 
 if __name__ == "__main__":

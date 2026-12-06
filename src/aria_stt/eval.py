@@ -16,6 +16,7 @@ import torch
 
 from aria_stt.audio import SR, LogMelSpectrogram, read_audio
 from aria_stt.dataset import load_mel_stats, read_manifest
+from aria_stt.decode import CTCDecoder
 from aria_stt.model import count_parameters, load_model
 from aria_stt.text import Tokenizer, cer_counts, edit_ops, wer_counts
 
@@ -29,6 +30,10 @@ def evaluate_checkpoint(
     threads: int = 1,
     max_samples: int = -1,
     report_path: Path | None = None,
+    lm_path: Path | None = None,
+    beam_width: int = 32,
+    lm_alpha: float = 0.5,
+    lm_beta: float = 1.0,
 ) -> dict:
     if device == "cpu":
         torch.set_num_threads(threads)
@@ -39,6 +44,7 @@ def evaluate_checkpoint(
     stats_dir = run_dir if (run_dir / "mel_stats.json").exists() else data_dir
 
     tokenizer = Tokenizer.load(tok_path)
+    decoder = CTCDecoder(tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta)
     mel_mean, mel_std = load_mel_stats(stats_dir)
     mel_fn = LogMelSpectrogram().to(device)
     mel_fn.set_stats(mel_mean, mel_std)
@@ -57,8 +63,10 @@ def evaluate_checkpoint(
     # Untimed warm-up on first 2 clips
     for r in rows[: min(2, len(rows))]:
         w = torch.from_numpy(read_audio(data_dir / r["audio"], target_sr=SR)).unsqueeze(0).to(device)
-        mel, ml = mel_fn(w)
-        _ = model.transcribe_greedy(mel, ml, tokenizer)
+        with torch.inference_mode():
+            mel, ml = mel_fn(w)
+            out = model(mel, ml)
+            _ = decoder.decode_logits(out["logits"], out["lengths"])  # type: ignore[arg-type]
 
     total_audio_s = 0.0
     total_infer_s = 0.0
@@ -72,8 +80,10 @@ def evaluate_checkpoint(
         w_t = torch.from_numpy(wav).unsqueeze(0).to(device)
 
         t0 = time.perf_counter()
-        mel, ml = mel_fn(w_t)
-        hyp = model.transcribe_greedy(mel, ml, tokenizer)[0]
+        with torch.inference_mode():
+            mel, ml = mel_fn(w_t)
+            out = model(mel, ml)
+            hyp = decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
         dt = time.perf_counter() - t0
 
         total_audio_s += dur
@@ -106,6 +116,8 @@ def evaluate_checkpoint(
     worst = sorted(scored_rows, key=lambda x: x["wer"], reverse=True)[:15]
     report = {
         "model": str(model_path),
+        "lm": str(lm_path) if lm_path else None,
+        "beam_width": beam_width if lm_path else 1,
         "params": count_parameters(model),
         "split": split,
         "source": source or "all",
@@ -146,8 +158,25 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--max-samples", type=int, default=-1)
     p.add_argument("--report", type=Path, default=None)
+    p.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA 4-gram model for beam search.")
+    p.add_argument("--beam-width", type=int, default=32)
+    p.add_argument("--lm-alpha", type=float, default=0.5)
+    p.add_argument("--lm-beta", type=float, default=1.0)
     args = p.parse_args()
-    evaluate_checkpoint(args.model, args.data, args.split, args.source, args.device, args.threads, args.max_samples, args.report)
+    evaluate_checkpoint(
+        args.model,
+        args.data,
+        args.split,
+        args.source,
+        args.device,
+        args.threads,
+        args.max_samples,
+        args.report,
+        lm_path=args.lm,
+        beam_width=args.beam_width,
+        lm_alpha=args.lm_alpha,
+        lm_beta=args.lm_beta,
+    )
 
 
 if __name__ == "__main__":

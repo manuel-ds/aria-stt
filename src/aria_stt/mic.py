@@ -18,6 +18,7 @@ import torch
 
 from aria_stt.audio import SR, LogMelSpectrogram, resample
 from aria_stt.dataset import load_mel_stats
+from aria_stt.decode import CTCDecoder
 from aria_stt.model import load_model
 from aria_stt.text import Tokenizer
 
@@ -220,10 +221,19 @@ window.addEventListener('keydown', (e) => {
 """
 
 
-def run_server(model_path: Path, host: str = "127.0.0.1", port: int = 8765, threads: int = 2, open_browser: bool = True) -> None:
+def run_server(
+    model_path: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    threads: int = 2,
+    open_browser: bool = True,
+    lm_path: Path | None = None,
+    beam_width: int = 32,
+) -> None:
     torch.set_num_threads(threads)
     run_dir = model_path.parent
     tokenizer = Tokenizer.load(run_dir / "tokenizer.json")
+    decoder = CTCDecoder(tokenizer, lm_path=lm_path, beam_width=beam_width)
     mel_mean, mel_std = load_mel_stats(run_dir)
     mel_fn = LogMelSpectrogram()
     mel_fn.set_stats(mel_mean, mel_std)
@@ -259,7 +269,8 @@ def run_server(model_path: Path, host: str = "127.0.0.1", port: int = 8765, thre
             else:
                 with torch.inference_mode():
                     mel, ml = mel_fn(torch.from_numpy(wav).unsqueeze(0))
-                    text = model.transcribe_greedy(mel, ml, tokenizer)[0]
+                    out = model(mel, ml)
+                    text = decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
             elapsed = time.perf_counter() - t0
             rtfx = dur / max(elapsed, 1e-9)
             print(f"[{dur:.2f}s -> {elapsed * 1000:.0f} ms, {rtfx:.1f}x RT] {text or '(silenzio)'}", flush=True)
@@ -275,7 +286,8 @@ def run_server(model_path: Path, host: str = "127.0.0.1", port: int = 8765, thre
             self.wfile.write(payload)
 
     url = f"http://{host}:{port}"
-    print(f"Aria-STT Live Mic pronto su {url} (modello: {model_path}, CPU threads={threads})")
+    lm_note = f", lm={lm_path.name}" if lm_path else ", greedy"
+    print(f"Aria-STT Live Mic pronto su {url} (modello: {model_path}{lm_note}, CPU threads={threads})")
     print("Premi Ctrl+C per chiudere.")
     if open_browser:
         webbrowser.open(url)
@@ -285,12 +297,22 @@ def run_server(model_path: Path, host: str = "127.0.0.1", port: int = 8765, thre
 def main() -> None:
     p = argparse.ArgumentParser(prog="python -m aria_stt.mic", description="Live local microphone demo for Aria-STT.")
     p.add_argument("--model", type=Path, default=Path("runs/pilot_v0_phonemes/best.safetensors"))
+    p.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA model for CTC beam search.")
+    p.add_argument("--beam-width", type=int, default=32)
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--no-browser", action="store_true")
     args = p.parse_args()
-    run_server(args.model, host=args.host, port=args.port, threads=args.threads, open_browser=not args.no_browser)
+    run_server(
+        args.model,
+        host=args.host,
+        port=args.port,
+        threads=args.threads,
+        open_browser=not args.no_browser,
+        lm_path=args.lm,
+        beam_width=args.beam_width,
+    )
 
 
 if __name__ == "__main__":

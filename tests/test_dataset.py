@@ -7,10 +7,15 @@ import soundfile as sf
 
 from aria_stt.audio import SR
 from aria_stt.dataset import (
+    SOURCES,
     LengthBucketBatchSampler,
     SpeechDataset,
+    _hash_split,
+    _is_clean_transcript,
     annotate_phonemes,
+    append_manifest,
     collate_batch,
+    export_corpus,
     load_mel_stats,
     min_ctc_frames,
     prepare_dataset,
@@ -118,4 +123,36 @@ def test_annotate_phonemes_with_aria(tmp_path: Path):
     # "gatto" must keep geminate `tː` as a single phoneme symbol
     gatto = next(r for r in rows if "gatto" in r["text"])
     assert "tː" in gatto["phonemes"]
+    # Second call is resumable and skips already-annotated clips
+    assert annotate_phonemes(tmp_path, aria_src=aria_src) == 0
+
+
+def test_phase3_sources_and_quality_guards(tmp_path: Path):
+    assert "yodas_granary" in SOURCES
+    assert SOURCES["yodas_granary"]["single_pass_split"] == "asr_only"
+    assert "minds14" in SOURCES
+    assert set(SOURCES["minds14"]["splits"]) == {"test"}
+
+    # Deterministic video-grouped split (~98% train, ~1% val, ~1% test)
+    splits = [_hash_split(f"video_{i}") for i in range(2000)]
+    assert _hash_split("video_42") == _hash_split("video_42")
+    assert splits.count("test") > 5
+    assert splits.count("validation") > 5
+    assert splits.count("train") > 1800
+
+    # Quality guard catches bad speaking rate & looping hallucinations
+    assert _is_clean_transcript("ciao come va oggi tutto bene", 2.5)
+    assert not _is_clean_transcript("ciao", 10.0)  # 0.4 chars/sec -> silence/music mismatch
+    assert not _is_clean_transcript("a" * 100, 2.0)  # 50 chars/sec -> impossible
+    assert not _is_clean_transcript("sì sì sì sì sì", 2.0)  # 5x repeated word loop
+
+    # Incremental append_manifest + zero-leakage export_corpus
+    append_manifest(tmp_path, [{"id": "a", "text": "ciao come va", "split": "train"}])
+    append_manifest(tmp_path, [{"id": "b", "text": "test segreto", "split": "test"}])
+    append_manifest(tmp_path, [{"id": "c", "text": "scartata", "split": "train", "discarded": "too_short"}])
+    assert len(read_manifest(tmp_path)) == 3
+    corpus_file = tmp_path / "corpus.txt"
+    n = export_corpus(tmp_path, corpus_file)
+    assert n == 1
+    assert corpus_file.read_text(encoding="utf-8").strip() == "ciao come va"
 
