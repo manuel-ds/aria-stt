@@ -23,6 +23,7 @@ import io
 import itertools
 import json
 import random
+import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -90,6 +91,16 @@ SOURCES: dict[str, dict] = {
         # Single CC-BY-3.0 YouTube/podcast split deterministically partitioned by original_audio_id (zero video leakage)
         "splits": {"train": "asr_only", "validation": "asr_only", "test": "asr_only"},
         "single_pass_split": "asr_only",
+        "text_keys": ("text",),
+        "speaker_keys": ("original_audio_id", "utt_id"),
+        "quality_guard": True,
+    },
+    "yodas_granary_ast": {
+        "repo": "espnet/yodas-granary",
+        "config": "Italian",
+        # Main ~1000h CC-BY-3.0 conversational YouTube Italian split (longer 5-18s utterances, grouped by video)
+        "splits": {"train": "ast", "validation": "ast", "test": "ast"},
+        "single_pass_split": "ast",
         "text_keys": ("text",),
         "speaker_keys": ("original_audio_id", "utt_id"),
         "quality_guard": True,
@@ -568,17 +579,29 @@ def annotate_phonemes(data_dir: Path, aria_src: Path | None = None) -> int:
         raise SystemExit(f"No rows in {data_dir / 'manifest.jsonl'}")
 
     annotated = 0
+    fallback_words = 0
     for r in rows:
         if r.get("discarded") or "phonemes" in r:
             continue
-        phs = transcribe_sentence(r["text"], auto_stress=False, normalize=False)
+        # Collapse repeated silent 'h' (e.g. "ahha", "ohhh") to avoid geminate-empty IndexError in aria.phonemes
+        clean_txt = re.sub(r"h{2,}", "h", r["text"])
+        try:
+            phs = transcribe_sentence(clean_txt, auto_stress=False, normalize=False)
+        except (IndexError, ValueError, KeyError):
+            phs = []
+            for w in clean_txt.split():
+                try:
+                    phs.extend(transcribe_sentence(w, auto_stress=False, normalize=False))
+                except (IndexError, ValueError, KeyError):
+                    fallback_words += 1
         # Keep pure acoustic phonemes (base symbol + length marker for geminates; drop `|` and punctuation)
         r["phonemes"] = [p.symbol + ("ː" if p.long else "") for p in phs if p.symbol != "|" and p.symbol not in PUNCTUATION]
         annotated += 1
 
     write_manifest(data_dir, rows)
     vocab = sorted({p for r in rows if not r.get("discarded") for p in r.get("phonemes", [])})
-    print(f"Annotated phonemes on {annotated} clips ({len(vocab)} unique phoneme symbols) -> {data_dir / 'manifest.jsonl'}")
+    extra = f" ({fallback_words} rare words skipped)" if fallback_words else ""
+    print(f"Annotated phonemes on {annotated} clips ({len(vocab)} unique phoneme symbols){extra} -> {data_dir / 'manifest.jsonl'}")
     return annotated
 
 
@@ -593,7 +616,7 @@ def export_corpus(data_dir: Path, out_path: Path, extra_yodas_texts: int = 0) ->
     lines: list[str] = []
     max_yodas_idx = -1
     for r in rows:
-        if r["source"] == "yodas_granary":
+        if r["source"] == "yodas_granary_ast":
             parts = str(r.get("id", "")).rsplit("_", 1)
             if len(parts) == 2 and parts[1].isdigit():
                 max_yodas_idx = max(max_yodas_idx, int(parts[1]))
@@ -613,12 +636,12 @@ def export_corpus(data_dir: Path, out_path: Path, extra_yodas_texts: int = 0) ->
             ds = load_dataset(
                 "espnet/yodas-granary",
                 "Italian",
-                split="asr_only",
+                split="ast",
                 streaming=True,
                 columns=["text", "original_audio_id", "utt_id", "duration"],
             )
         except TypeError:
-            ds = load_dataset("espnet/yodas-granary", "Italian", split="asr_only", streaming=True)
+            ds = load_dataset("espnet/yodas-granary", "Italian", split="ast", streaming=True)
             ds = ds.remove_columns([c for c in ds.column_names if c not in ("text", "original_audio_id", "utt_id", "duration")])
         added = 0
         for idx, item in enumerate(ds):
