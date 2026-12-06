@@ -167,7 +167,8 @@ def train(args: argparse.Namespace) -> Path:
         dropout=args.dropout,
         interctc_layers=inter_layers,
         phoneme_vocab_size=len(phoneme_vocab) if phoneme_vocab else 0,
-        phoneme_upsample=args.phoneme_upsample if phoneme_vocab else 1,
+        phoneme_upsample=1 if args.dual_speed else (args.phoneme_upsample if phoneme_vocab else 1),
+        dual_speed=args.dual_speed,
     )
     model = AriaSTT(cfg).to(device)
     ema_model: AriaSTT | None = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
@@ -206,6 +207,7 @@ def train(args: argparse.Namespace) -> Path:
 
     print(
         f"Aria-STT | device={device} bf16={use_bf16} | params={count_parameters(model):,} | "
+        f"dual_speed={cfg.dual_speed} cr_ctc={args.cr_ctc_weight} | "
         f"train={len(train_ds)} clips ({sum(train_ds.durations) / 3600:.2f} h) | "
         f"val={len(val_ds)} clips | epochs={args.epochs} (~{total_steps} steps)"
     )
@@ -219,7 +221,7 @@ def train(args: argparse.Namespace) -> Path:
         spec_aug.train()
         optimizer.zero_grad(set_to_none=True)
 
-        ep_loss = ep_ctc = ep_inter = 0.0
+        ep_loss = ep_ctc = ep_inter = ep_cr = 0.0
         n_batches = 0
         n_steps_ep = len(train_loader)
 
@@ -233,25 +235,43 @@ def train(args: argparse.Namespace) -> Path:
 
             with torch.no_grad():
                 mel, mel_lens = mel_fn(wav, wav_lens)
-                if not args.no_spec_aug:
-                    mel = spec_aug(mel, mel_lens)
+                if args.cr_ctc_weight > 0.0:
+                    mel_a = spec_aug(mel, mel_lens) if not args.no_spec_aug else mel
+                    mel_b = spec_aug(mel, mel_lens) if not args.no_spec_aug else mel
+                else:
+                    if not args.no_spec_aug:
+                        mel = spec_aug(mel, mel_lens)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                loss, m = model.compute_loss(
-                    mel,
-                    mel_lens,
-                    targets,
-                    target_lens,
-                    phoneme_targets=ph_tgts,
-                    phoneme_lengths=ph_lens,
-                    inter_weight=args.inter_weight,
-                )
+                if args.cr_ctc_weight > 0.0:
+                    loss, m = model.compute_cr_ctc_loss(
+                        mel_a,
+                        mel_b,
+                        mel_lens,
+                        targets,
+                        target_lens,
+                        phoneme_targets=ph_tgts,
+                        phoneme_lengths=ph_lens,
+                        inter_weight=args.inter_weight,
+                        cr_weight=args.cr_ctc_weight,
+                    )
+                else:
+                    loss, m = model.compute_loss(
+                        mel,
+                        mel_lens,
+                        targets,
+                        target_lens,
+                        phoneme_targets=ph_tgts,
+                        phoneme_lengths=ph_lens,
+                        inter_weight=args.inter_weight,
+                    )
                 scaled_loss = loss / args.grad_accum
 
             scaled_loss.backward()
             ep_loss += m["loss"]
             ep_ctc += m["ctc"]
             ep_inter += m["inter_ctc"]
+            ep_cr += m["cr_ctc"]
             n_batches += 1
 
             if step_in_ep % args.grad_accum == 0 or step_in_ep == n_steps_ep:
@@ -283,6 +303,7 @@ def train(args: argparse.Namespace) -> Path:
             "train_loss": round(ep_loss / max(n_batches, 1), 4),
             "train_ctc": round(ep_ctc / max(n_batches, 1), 4),
             "train_inter": round(ep_inter / max(n_batches, 1), 4),
+            "train_cr": round(ep_cr / max(n_batches, 1), 4),
             "val_loss": round(val["loss"], 4),
             "val_wer": round(val["wer"], 4),
             "val_cer": round(val["cer"], 4),
@@ -350,6 +371,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--interctc-layers", type=str, default="4,8")
     p.add_argument("--phoneme-interctc", action="store_true")
     p.add_argument("--phoneme-upsample", type=int, default=1, help="Temporal upsample for layer-4 phoneme head (e.g. 2 -> 40ms).")
+    p.add_argument("--dual-speed", action="store_true", help="40ms layers 1..phoneme_layer -> 2x downsample -> 80ms deeper layers.")
+    p.add_argument("--cr-ctc-weight", type=float, default=0.0, help="CR-CTC consistency KL weight (e.g. 0.2; 0 disables).")
     p.add_argument("--ema-decay", type=float, default=0.0, help="EMA weight decay (e.g. 0.9998); 0 disables EMA.")
     p.add_argument("--save-every-epoch", action="store_true", help="Save bf16 epoch_NN.safetensors for post-hoc averaging.")
     p.add_argument("--silence-prob", type=float, default=0.04)

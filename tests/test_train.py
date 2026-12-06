@@ -95,9 +95,10 @@ def test_train_resume_eval_and_transcribe_e2e(tmp_path: Path):
     assert (run_dir / "mel_stats.json").exists()
     assert len((run_dir / "metrics.jsonl").read_text().splitlines()) == 2
 
-    # Resume for 1 more epoch
-    train(parser.parse_args([*base_args, "--epochs", "3", "--resume"]))
+    # Resume for 1 more epoch with Dual-Speed? No, same architecture with CR-CTC + EMA + save-every-epoch
+    train(parser.parse_args([*base_args, "--epochs", "3", "--resume", "--cr-ctc-weight", "0.2", "--ema-decay", "0.99", "--save-every-epoch"]))
     assert len((run_dir / "metrics.jsonl").read_text().splitlines()) == 3
+    assert (run_dir / "epoch_03.safetensors").exists()
 
     # Evaluate checkpoint & write JSON report
     report_path = run_dir / "eval_val.json"

@@ -117,6 +117,80 @@ def test_phoneme_upsample_2x_and_legacy_config_compat():
     loss.backward()
 
 
+def test_dual_speed_encoder_shapes_padding_invariance_and_save_load(tmp_path: Path):
+    """Dual-Speed (40ms layers 1..phoneme_layer -> 2x downsample -> 80ms deeper) preserves exact lengths & padding invariance."""
+    torch.manual_seed(0)
+    # Legacy best.json without `dual_speed` must default to False
+    assert Config.from_dict({"vocab_size": 512}).dual_speed is False
+
+    cfg = Config(
+        vocab_size=64,
+        d_model=64,
+        n_layers=6,
+        n_heads=4,
+        dropout=0.0,
+        interctc_layers=(2, 4),
+        phoneme_vocab_size=35,
+        dual_speed=True,
+    )
+    model = AriaSTT(cfg).eval()
+
+    # Exact output lengths for even & odd mel lengths
+    for t_mel in (17, 64, 100, 101, 255):
+        mel = torch.randn(1, t_mel, cfg.n_mels)
+        lens = torch.tensor([t_mel])
+        out = model(mel, lens)
+        assert out["logits"].shape == (1, int(subsampled_lengths(lens, stages=3).item()), cfg.vocab_size + 1)
+        _, p_logits, is_ph = out["inter_logits"][0]
+        assert is_ph is True
+        assert p_logits.shape == (1, int(subsampled_lengths(lens, stages=2).item()), cfg.phoneme_vocab_size + 1)
+
+    # Strict right-padding invariance across BOTH 40ms and 80ms stages (including odd 40ms length!)
+    for t_mel in (64, 65, 100, 101):
+        mel_a = torch.randn(1, t_mel, cfg.n_mels)
+        mel_padded = torch.cat([mel_a, torch.zeros(1, 35, cfg.n_mels)], dim=1)
+        with torch.inference_mode():
+            out_a = model(mel_a, torch.tensor([t_mel]))
+            out_p = model(mel_padded, torch.tensor([t_mel]))
+        t_valid = int(out_a["lengths"].item())
+        assert out_p["lengths"].item() == t_valid
+        max_diff = (out_a["logits"][0, :t_valid] - out_p["logits"][0, :t_valid]).abs().max().item()
+        assert max_diff < 1e-4, f"Padding leakage for t_mel={t_mel}: max_diff={max_diff}"
+
+    # CR-CTC loss + backward + save/load roundtrip
+    model.train()
+    mel_a = torch.randn(2, 160, cfg.n_mels)
+    mel_b = mel_a + 0.05 * torch.randn_like(mel_a)
+    mel_lens = torch.tensor([160, 121])
+    targets = torch.tensor([1, 5, 8, 3, 2, 7], dtype=torch.long)
+    target_lens = torch.tensor([3, 3], dtype=torch.long)
+    ph_targets = torch.arange(1, 29, dtype=torch.long).repeat(2)
+    ph_lens = torch.tensor([28, 28], dtype=torch.long)
+
+    loss, metrics = model.compute_cr_ctc_loss(
+        mel_a, mel_b, mel_lens, targets, target_lens, ph_targets, ph_lens, cr_weight=0.2
+    )
+    assert torch.isfinite(loss)
+    assert metrics["inter_ctc"] > 0.0
+    assert metrics["cr_ctc"] > 0.0
+    loss.backward()
+
+    ckpt = tmp_path / "dual_speed.safetensors"
+    save_model(model, ckpt)
+    reloaded = load_model(ckpt)
+    assert reloaded.c.dual_speed is True
+    with torch.inference_mode():
+        a = model.eval()(mel_a, mel_lens)["logits"]
+        b = reloaded(mel_a, mel_lens)["logits"]
+    assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_default_dual_speed_model_size_is_under_12m():
+    model = AriaSTT(Config(vocab_size=1024, phoneme_vocab_size=51, dual_speed=True))
+    n_params = count_parameters(model)
+    assert 9_000_000 <= n_params <= 12_500_000, f"Unexpected dual-speed param count: {n_params:,}"
+
+
 def test_ctc_overfit_sanity():
     """Tiny FastConformer + Self-Conditioned InterCTC must overfit 2 synthetic patterns to exact decode."""
     torch.manual_seed(0)

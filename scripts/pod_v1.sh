@@ -19,6 +19,9 @@ ARIA_TTS_COMMIT="${ARIA_TTS_COMMIT:-ec5ba4dfa8d2060a811323d2024b03f4783923df}"
 USE_SYSTEM_PYTHON="${USE_SYSTEM_PYTHON:-false}"
 BUILD_KENLM="${BUILD_KENLM:-false}"
 EXTRA_KENLM_TEXTS="${EXTRA_KENLM_TEXTS:-400000}"
+DUAL_SPEED="${DUAL_SPEED:-true}"
+CR_CTC_WEIGHT="${CR_CTC_WEIGHT:-0.2}"
+BATCH_SECONDS="${BATCH_SECONDS:-240}"
 
 cd "${REPO_DIR}"
 
@@ -76,19 +79,28 @@ print('Impossible phoneme CTC @1x (80ms):', {s: f'{bad1[s]/tot[s]:.1%}' for s in
 print('Impossible phoneme CTC @2x (40ms):', {s: f'{bad2[s]/tot[s]:.2%}' for s in tot})
 "
 
-echo "==> 4. Training Aria-STT v1 (Pre-Norm FastConformer 10.9M + 2x-upsampled Aria Phoneme InterCTC + EMA)"
+ARCH_FLAGS=(--phoneme-interctc)
+if [[ "${DUAL_SPEED}" == "true" ]]; then
+    ARCH_FLAGS+=(--dual-speed)
+    ARCH_DESC="Dual-Speed 40ms->80ms + Aria Phoneme InterCTC"
+else
+    ARCH_FLAGS+=(--phoneme-upsample 2)
+    ARCH_DESC="80ms + 2x-upsampled Aria Phoneme InterCTC"
+fi
+
+echo "==> 4. Training Aria-STT v1 (${ARCH_DESC} + CR-CTC=${CR_CTC_WEIGHT} + EMA)"
 "${PY[@]}" -m aria_stt.train \
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \
     --epochs "${EPOCHS}" \
-    --batch-seconds 300 \
+    --batch-seconds "${BATCH_SECONDS}" \
     --max-batch-size 128 \
     --lr 1.0e-3 \
     --warmup-steps 3000 \
     --grad-clip 1.0 \
     --interctc-layers 4,8 \
-    --phoneme-interctc \
-    --phoneme-upsample 2 \
+    "${ARCH_FLAGS[@]}" \
+    --cr-ctc-weight "${CR_CTC_WEIGHT}" \
     --ema-decay 0.9998 \
     --save-every-epoch \
     --silence-prob 0.04 \

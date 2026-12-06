@@ -36,6 +36,7 @@ class Config:
     interctc_layers: tuple[int, ...] = (4, 8)  # 1-indexed layers with Self-Conditioned InterCTC
     phoneme_vocab_size: int = 0  # >0: first InterCTC layer predicts phonemes (2-stage ablation)
     phoneme_upsample: int = 1  # >1: temporal upsample factor (e.g. 2 -> 40 ms) for phoneme InterCTC head
+    dual_speed: bool = False  # True: 4x (40 ms) layers 1..phoneme_layer -> 2x downsample -> 8x (80 ms) deeper layers
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -50,27 +51,36 @@ class Config:
         return cls(**d)
 
 
-def subsampled_lengths(mel_lengths: torch.Tensor) -> torch.Tensor:
-    """Exact output time length after three stride-2 Conv2D layers (kernel=3, padding=1)."""
+def subsampled_lengths(mel_lengths: torch.Tensor, stages: int = 3) -> torch.Tensor:
+    """Exact output time length after `stages` stride-2 layers (kernel=3, padding=1)."""
     lengths = mel_lengths
-    for _ in range(3):
+    for _ in range(stages):
         lengths = torch.div(lengths + 1, 2, rounding_mode="floor")
     return lengths.clamp_min(1)
 
 
 class DepthwiseSubsampling(nn.Module):
-    """FastConformer 8x time & frequency downsampler using depthwise-separable Conv2D."""
+    """FastConformer depthwise-separable Conv2D downsampler (8x for stages=3, 4x for stages=2)."""
 
-    def __init__(self, n_mels: int, d_model: int):
+    def __init__(self, n_mels: int, d_model: int, stages: int = 3):
         super().__init__()
+        if stages not in (2, 3):
+            raise ValueError(f"stages must be 2 or 3, got {stages}")
+        self.stages = stages
         self.conv1 = nn.Conv2d(1, d_model, kernel_size=3, stride=2, padding=1)
         self.dw2 = nn.Conv2d(d_model, d_model, kernel_size=3, stride=2, padding=1, groups=d_model)
         self.pw2 = nn.Conv2d(d_model, d_model, kernel_size=1)
-        self.dw3 = nn.Conv2d(d_model, d_model, kernel_size=3, stride=2, padding=1, groups=d_model)
-        self.pw3 = nn.Conv2d(d_model, d_model, kernel_size=1)
+        if stages == 3:
+            self.dw3: nn.Conv2d | None = nn.Conv2d(
+                d_model, d_model, kernel_size=3, stride=2, padding=1, groups=d_model
+            )
+            self.pw3: nn.Conv2d | None = nn.Conv2d(d_model, d_model, kernel_size=1)
+        else:
+            self.dw3 = None
+            self.pw3 = None
 
         freq_out = n_mels
-        for _ in range(3):
+        for _ in range(stages):
             freq_out = (freq_out + 1) // 2
         self.proj = nn.Linear(d_model * freq_out, d_model)
         self.norm = nn.LayerNorm(d_model)
@@ -82,18 +92,39 @@ class DepthwiseSubsampling(nn.Module):
             return t * m[:, None, :, None]
 
         x = _mask_t(mel.unsqueeze(1), mel_lengths)
-        l1 = torch.div(mel_lengths + 1, 2, rounding_mode="floor").clamp_min(1)
-        x = _mask_t(F.silu(self.conv1(x)), l1)
-        l2 = torch.div(l1 + 1, 2, rounding_mode="floor").clamp_min(1)
-        x = _mask_t(F.silu(self.pw2(self.dw2(x))), l2)
-        l3 = torch.div(l2 + 1, 2, rounding_mode="floor").clamp_min(1)
-        x = _mask_t(F.silu(self.pw3(self.dw3(x))), l3)
+        l_cur = torch.div(mel_lengths + 1, 2, rounding_mode="floor").clamp_min(1)
+        x = _mask_t(F.silu(self.conv1(x)), l_cur)
+        l_cur = torch.div(l_cur + 1, 2, rounding_mode="floor").clamp_min(1)
+        x = _mask_t(F.silu(self.pw2(self.dw2(x))), l_cur)
+        if self.dw3 is not None and self.pw3 is not None:
+            l_cur = torch.div(l_cur + 1, 2, rounding_mode="floor").clamp_min(1)
+            x = _mask_t(F.silu(self.pw3(self.dw3(x))), l_cur)
 
         bsz, ch, t_out, f_out = x.shape
         x = x.permute(0, 2, 1, 3).reshape(bsz, t_out, ch * f_out)
         x = self.norm(self.proj(x))
-        out_lengths = l3.clamp(max=t_out)
+        out_lengths = l_cur.clamp(max=t_out)
         return x, out_lengths
+
+
+class TemporalDownsample(nn.Module):
+    """Masked 2x temporal downsampler (40 ms -> 80 ms) with strided residual highway."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(d_model)
+        self.dw = nn.Conv1d(d_model, d_model, kernel_size=3, stride=2, padding=1, groups=d_model)
+        self.pw = nn.Linear(d_model, d_model)
+
+    def forward(self, x: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        valid = torch.arange(x.shape[1], device=x.device).unsqueeze(0) < lengths.unsqueeze(1)
+        h = self.norm(x) * valid.unsqueeze(-1)
+        y = self.dw(h.transpose(1, 2)).transpose(1, 2)
+        skip = (x * valid.unsqueeze(-1))[:, ::2, :]
+        out_lengths = torch.div(lengths + 1, 2, rounding_mode="floor").clamp_min(1).clamp(max=y.shape[1])
+        out_valid = torch.arange(y.shape[1], device=y.device).unsqueeze(0) < out_lengths.unsqueeze(1)
+        out = (skip + self.pw(F.silu(y))) * out_valid.unsqueeze(-1)
+        return out, out_lengths
 
 
 def _rope_cos_sin(seq_len: int, head_dim: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
@@ -217,7 +248,7 @@ class AriaSTT(nn.Module):
     def __init__(self, c: Config):
         super().__init__()
         self.c = c
-        self.subsampling = DepthwiseSubsampling(c.n_mels, c.d_model)
+        self.subsampling = DepthwiseSubsampling(c.n_mels, c.d_model, stages=2 if c.dual_speed else 3)
         self.blocks = nn.ModuleList([ConformerBlock(c) for _ in range(c.n_layers)])
         self.final_norm = nn.LayerNorm(c.d_model)
         self.ctc_head = nn.Linear(c.d_model, c.vocab_size + 1)
@@ -225,7 +256,7 @@ class AriaSTT(nn.Module):
         # Self-Conditioned InterCTC projections (optional 2-stage phoneme head on first InterCTC layer)
         self.inter_layers = tuple(l for l in c.interctc_layers if 1 <= l < c.n_layers)
         if c.phoneme_vocab_size > 0 and self.inter_layers:
-            k = max(1, int(c.phoneme_upsample))
+            k = 1 if c.dual_speed else max(1, int(c.phoneme_upsample))
             self.phoneme_layer = self.inter_layers[0]
             self.phoneme_head = nn.Linear(c.d_model, k * (c.phoneme_vocab_size + 1))
             self.phoneme_back = nn.Linear(k * (c.phoneme_vocab_size + 1), c.d_model)
@@ -234,42 +265,63 @@ class AriaSTT(nn.Module):
             self.phoneme_head = None
             self.phoneme_back = None
 
+        if c.dual_speed:
+            self.downsample_layer = (
+                self.phoneme_layer
+                if self.phoneme_layer > 0
+                else (self.inter_layers[0] if self.inter_layers else max(1, c.n_layers // 3))
+            )
+            self.mid_downsample: TemporalDownsample | None = TemporalDownsample(c.d_model)
+        else:
+            self.downsample_layer = -1
+            self.mid_downsample = None
+
         has_token_inter = any(l != self.phoneme_layer for l in self.inter_layers)
         self.inter_back = nn.Linear(c.vocab_size + 1, c.d_model) if has_token_inter else None
 
     def forward(
         self, mel: torch.Tensor, mel_lengths: torch.Tensor | None = None
     ) -> dict[str, object]:
-        """mel: [B, T_mel, n_mels] -> dict with `logits` [B, T_out, V+1], `lengths`, `inter_logits`, `hidden`."""
+        """mel: [B, T_mel, n_mels] -> dict with `logits` [B, T_out, V+1], `lengths`, `inter_logits`, `inter_lengths`, `hidden`."""
         if mel_lengths is None:
             mel_lengths = torch.full((mel.shape[0],), mel.shape[1], device=mel.device, dtype=torch.long)
 
-        x, out_lengths = self.subsampling(mel, mel_lengths)
-        _bsz, t_out, _ = x.shape
-        valid_mask = torch.arange(t_out, device=x.device).unsqueeze(0) < out_lengths.unsqueeze(1)
-        cos, sin = _rope_cos_sin(t_out, self.c.d_model // self.c.n_heads, x.device, x.dtype)
+        x, cur_lengths = self.subsampling(mel, mel_lengths)
+        _bsz, t_cur, _ = x.shape
+        valid_mask = torch.arange(t_cur, device=x.device).unsqueeze(0) < cur_lengths.unsqueeze(1)
+        cos, sin = _rope_cos_sin(t_cur, self.c.d_model // self.c.n_heads, x.device, x.dtype)
 
         inter_logits: list[tuple[int, torch.Tensor, bool]] = []
+        inter_lengths: list[torch.Tensor] = []
         for idx, block in enumerate(self.blocks, start=1):
             x = block(x, valid_mask, cos, sin)
             if idx in self.inter_layers:
                 h_norm = self.final_norm(x)
                 if idx == self.phoneme_layer and self.phoneme_head is not None and self.phoneme_back is not None:
-                    k = max(1, int(self.c.phoneme_upsample))
-                    p_logits = self.phoneme_head(h_norm).reshape(_bsz, t_out * k, self.c.phoneme_vocab_size + 1)
+                    k = 1 if self.c.dual_speed else max(1, int(self.c.phoneme_upsample))
+                    p_logits = self.phoneme_head(h_norm).reshape(_bsz, t_cur * k, self.c.phoneme_vocab_size + 1)
                     inter_logits.append((idx, p_logits, True))
-                    x = x + self.phoneme_back(F.softmax(p_logits, dim=-1).reshape(_bsz, t_out, -1))
+                    inter_lengths.append(cur_lengths * k)
+                    x = x + self.phoneme_back(F.softmax(p_logits, dim=-1).reshape(_bsz, t_cur, -1))
                 elif self.inter_back is not None:
                     i_logits = self.ctc_head(h_norm)
                     inter_logits.append((idx, i_logits, False))
+                    inter_lengths.append(cur_lengths)
                     x = x + self.inter_back(F.softmax(i_logits, dim=-1))
+
+            if idx == self.downsample_layer and self.mid_downsample is not None:
+                x, cur_lengths = self.mid_downsample(x, cur_lengths)
+                t_cur = x.shape[1]
+                valid_mask = torch.arange(t_cur, device=x.device).unsqueeze(0) < cur_lengths.unsqueeze(1)
+                cos, sin = _rope_cos_sin(t_cur, self.c.d_model // self.c.n_heads, x.device, x.dtype)
 
         x = self.final_norm(x)
         logits = self.ctc_head(x)
         return {
             "logits": logits,
-            "lengths": out_lengths,
+            "lengths": cur_lengths,
             "inter_logits": inter_logits,
+            "inter_lengths": inter_lengths,
             "hidden": x,
         }
 
@@ -309,6 +361,38 @@ class AriaSTT(nn.Module):
 
         return total_loss / max(bsz, 1)
 
+    def _loss_from_out(
+        self,
+        out: dict[str, object],
+        targets: torch.Tensor,
+        target_lengths: torch.Tensor,
+        phoneme_targets: torch.Tensor | None = None,
+        phoneme_lengths: torch.Tensor | None = None,
+        inter_weight: float = 0.3,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
+        out_lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
+        inter_logits: list[tuple[int, torch.Tensor, bool]] = out["inter_logits"]  # type: ignore[assignment]
+        inter_lengths: list[torch.Tensor] = out["inter_lengths"]  # type: ignore[assignment]
+
+        main_loss = self._ctc_with_silence(logits, out_lengths, targets, target_lengths)
+
+        aux_losses: list[torch.Tensor] = []
+        for (_, i_logits, is_phoneme), i_lens in zip(inter_logits, inter_lengths):
+            if is_phoneme:
+                if phoneme_targets is not None and phoneme_lengths is not None:
+                    aux_losses.append(self._ctc_with_silence(i_logits, i_lens, phoneme_targets, phoneme_lengths))
+            else:
+                aux_losses.append(self._ctc_with_silence(i_logits, i_lens, targets, target_lengths))
+
+        if aux_losses and inter_weight > 0.0:
+            aux_mean = torch.stack(aux_losses).mean()
+            total = (1.0 - inter_weight) * main_loss + inter_weight * aux_mean
+        else:
+            aux_mean = main_loss.new_zeros(())
+            total = main_loss
+        return total, main_loss, aux_mean
+
     def compute_loss(
         self,
         mel: torch.Tensor,
@@ -321,28 +405,70 @@ class AriaSTT(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Computes main CTC loss + Self-Conditioned InterCTC auxiliary losses."""
         out = self.forward(mel, mel_lengths)
+        total, main_loss, aux_mean = self._loss_from_out(
+            out, targets, target_lengths, phoneme_targets, phoneme_lengths, inter_weight
+        )
+        metrics = {
+            "loss": float(total.item()),
+            "ctc": float(main_loss.item()),
+            "inter_ctc": float(aux_mean.item()),
+            "cr_ctc": 0.0,
+        }
+        return total, metrics
+
+    def compute_cr_ctc_loss(
+        self,
+        mel_a: torch.Tensor,
+        mel_b: torch.Tensor,
+        mel_lengths: torch.Tensor,
+        targets: torch.Tensor,
+        target_lengths: torch.Tensor,
+        phoneme_targets: torch.Tensor | None = None,
+        phoneme_lengths: torch.Tensor | None = None,
+        inter_weight: float = 0.3,
+        cr_weight: float = 0.2,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Consistency-Regularized CTC (Yao et al., ICLR 2025) over two SpecAugment views.
+
+        Runs a single fused [2B, T, n_mels] forward pass, averages CTC+InterCTC across both views,
+        and adds symmetric stop-gradient KL divergence on valid frames of the final logits.
+        """
+        bsz = mel_a.shape[0]
+        mel_cat = torch.cat([mel_a, mel_b], dim=0)
+        mel_lens_cat = torch.cat([mel_lengths, mel_lengths], dim=0)
+        targets_cat = torch.cat([targets, targets], dim=0)
+        target_lens_cat = torch.cat([target_lengths, target_lengths], dim=0)
+        ph_tgts_cat = torch.cat([phoneme_targets, phoneme_targets], dim=0) if phoneme_targets is not None else None
+        ph_lens_cat = torch.cat([phoneme_lengths, phoneme_lengths], dim=0) if phoneme_lengths is not None else None
+
+        out = self.forward(mel_cat, mel_lens_cat)
+        ctc_total, main_loss, aux_mean = self._loss_from_out(
+            out, targets_cat, target_lens_cat, ph_tgts_cat, ph_lens_cat, inter_weight
+        )
+
         logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
         out_lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
-        inter_logits: list[tuple[int, torch.Tensor, bool]] = out["inter_logits"]  # type: ignore[assignment]
+        logits_a, logits_b = logits[:bsz], logits[bsz:]
+        lens = out_lengths[:bsz]
 
-        main_loss = self._ctc_with_silence(logits, out_lengths, targets, target_lengths)
+        logp_a = F.log_softmax(logits_a.float(), dim=-1)
+        logp_b = F.log_softmax(logits_b.float(), dim=-1)
+        p_a = logp_a.detach().exp()
+        p_b = logp_b.detach().exp()
+        kl_ab = (p_b * (logp_b.detach() - logp_a)).sum(dim=-1)
+        kl_ba = (p_a * (logp_a.detach() - logp_b)).sum(dim=-1)
 
-        aux_losses: list[torch.Tensor] = []
-        for _, i_logits, is_phoneme in inter_logits:
-            if is_phoneme:
-                if phoneme_targets is not None and phoneme_lengths is not None:
-                    p_lens = out_lengths * max(1, int(self.c.phoneme_upsample))
-                    aux_losses.append(self._ctc_with_silence(i_logits, p_lens, phoneme_targets, phoneme_lengths))
-            else:
-                aux_losses.append(self._ctc_with_silence(i_logits, out_lengths, targets, target_lengths))
+        valid = torch.arange(logits_a.shape[1], device=logits.device).unsqueeze(0) < lens.unsqueeze(1)
+        cr_per_item = (0.5 * (kl_ab + kl_ba) * valid).sum(dim=1) / lens.clamp_min(1).float()
+        cr_loss = cr_per_item.mean()
 
-        if aux_losses and inter_weight > 0.0:
-            aux_mean = torch.stack(aux_losses).mean()
-            total = (1.0 - inter_weight) * main_loss + inter_weight * aux_mean
-            metrics = {"loss": float(total.item()), "ctc": float(main_loss.item()), "inter_ctc": float(aux_mean.item())}
-        else:
-            total = main_loss
-            metrics = {"loss": float(total.item()), "ctc": float(main_loss.item()), "inter_ctc": 0.0}
+        total = ctc_total + cr_weight * cr_loss
+        metrics = {
+            "loss": float(total.item()),
+            "ctc": float(main_loss.item()),
+            "inter_ctc": float(aux_mean.item()),
+            "cr_ctc": float(cr_loss.item()),
+        }
         return total, metrics
 
     @torch.inference_mode()
