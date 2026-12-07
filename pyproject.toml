@@ -25,6 +25,11 @@ notebooks = [
 data = [
     "datasets>=3.0",
 ]
+bench = [
+    "faster-whisper>=1.1",
+    "num2words>=0.5.13",
+    "vosk==0.3.44",  # last release with a macOS (universal2) wheel
+]
 web = [
     "onnx>=1.17",
     "onnxruntime>=1.20",

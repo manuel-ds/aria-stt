@@ -32,8 +32,10 @@ from aria_stt.dataset import (
     load_mel_stats,
     read_manifest,
 )
+from aria_stt.decode import TransducerDecoder
 from aria_stt.model import AriaSTT, Config, count_parameters, save_model
 from aria_stt.text import Tokenizer, corpus_cer, corpus_wer
+from aria_stt.transducer import compute_rnnt_with_silence
 
 
 def _cosine_lr(step: int, total_steps: int, warmup_steps: int, max_lr: float, min_lr: float) -> float:
@@ -61,8 +63,12 @@ def evaluate_split(
     model.eval()
     refs: list[str] = []
     hyps: list[str] = []
+    ctc_hyps: list[str] = []
     total_loss = 0.0
     n_batches = 0
+    is_transducer = bool(model.c.transducer and model.predictor is not None and model.joiner is not None)
+    rnnt_dec = TransducerDecoder(tokenizer, beam_size=1) if is_transducer else None
+
     for batch in loader:
         wav = batch["wav"].to(device, non_blocking=True)
         wav_lens = batch["wav_lengths"].to(device, non_blocking=True)
@@ -74,21 +80,40 @@ def evaluate_split(
             out = model(mel, mel_lens)
             logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
             out_lens: torch.Tensor = out["lengths"]  # type: ignore[assignment]
-            loss = model._ctc_with_silence(logits, out_lens, targets, target_lens)
-            pred_ids = logits.argmax(dim=-1)
-        preds = [tokenizer.ctc_collapse(pred_ids[b, : int(out_lens[b].item())].tolist()) for b in range(pred_ids.shape[0])]
+            if is_transducer and rnnt_dec is not None:
+                hidden: torch.Tensor = out["hidden"]  # type: ignore[assignment]
+                loss = compute_rnnt_with_silence(
+                    model.predictor, model.joiner, hidden, out_lens, targets, target_lens  # type: ignore[arg-type]
+                )
+                preds = rnnt_dec.decode_hidden(model, hidden, out_lens)
+                pred_ids = logits.argmax(dim=-1)
+                ctc_preds = [
+                    tokenizer.ctc_collapse(pred_ids[b, : int(out_lens[b].item())].tolist())
+                    for b in range(pred_ids.shape[0])
+                ]
+                ctc_hyps.extend(ctc_preds)
+            else:
+                loss = model._ctc_with_silence(logits, out_lens, targets, target_lens)
+                pred_ids = logits.argmax(dim=-1)
+                preds = [
+                    tokenizer.ctc_collapse(pred_ids[b, : int(out_lens[b].item())].tolist())
+                    for b in range(pred_ids.shape[0])
+                ]
         total_loss += float(loss.item())
         n_batches += 1
         refs.extend(batch["texts"])
         hyps.extend(preds)
 
-    return {
+    res = {
         "loss": total_loss / max(n_batches, 1),
         "wer": corpus_wer(refs, hyps, normalize=False),
         "cer": corpus_cer(refs, hyps, normalize=False),
         "samples": list(zip(refs[:3], hyps[:3])),
         "n_clips": len(refs),
     }
+    if is_transducer and ctc_hyps:
+        res["ctc_wer"] = corpus_wer(refs, ctc_hyps, normalize=False)
+    return res
 
 
 def train(args: argparse.Namespace) -> Path:
@@ -169,6 +194,10 @@ def train(args: argparse.Namespace) -> Path:
         phoneme_vocab_size=len(phoneme_vocab) if phoneme_vocab else 0,
         phoneme_upsample=1 if args.dual_speed else (args.phoneme_upsample if phoneme_vocab else 1),
         dual_speed=args.dual_speed,
+        transducer=args.transducer,
+        transducer_pred_dim=args.transducer_pred_dim,
+        transducer_joiner_dim=args.transducer_joiner_dim,
+        transducer_context_size=args.transducer_context_size,
     )
     model = AriaSTT(cfg).to(device)
     ema_model: AriaSTT | None = copy.deepcopy(model).eval() if args.ema_decay > 0.0 else None
@@ -205,9 +234,15 @@ def train(args: argparse.Namespace) -> Path:
     total_steps = steps_per_epoch * args.epochs
     warmup_steps = min(args.warmup_steps, max(1, total_steps // 10))
 
+    tr_note = (
+        f" transducer=True(ctx={cfg.transducer_context_size},pred={cfg.transducer_pred_dim},"
+        f"join={cfg.transducer_joiner_dim},ctc_w={args.ctc_weight})"
+        if cfg.transducer
+        else ""
+    )
     print(
         f"Aria-STT | device={device} bf16={use_bf16} | params={count_parameters(model):,} | "
-        f"dual_speed={cfg.dual_speed} cr_ctc={args.cr_ctc_weight} | "
+        f"dual_speed={cfg.dual_speed} cr_ctc={args.cr_ctc_weight}{tr_note} | "
         f"train={len(train_ds)} clips ({sum(train_ds.durations) / 3600:.2f} h) | "
         f"val={len(val_ds)} clips | epochs={args.epochs} (~{total_steps} steps)"
     )
@@ -221,7 +256,7 @@ def train(args: argparse.Namespace) -> Path:
         spec_aug.train()
         optimizer.zero_grad(set_to_none=True)
 
-        ep_loss = ep_ctc = ep_inter = ep_cr = 0.0
+        ep_loss = ep_rnnt = ep_ctc = ep_inter = ep_cr = 0.0
         n_batches = 0
         n_steps_ep = len(train_loader)
 
@@ -254,6 +289,7 @@ def train(args: argparse.Namespace) -> Path:
                         phoneme_lengths=ph_lens,
                         inter_weight=args.inter_weight,
                         cr_weight=args.cr_ctc_weight,
+                        ctc_weight=args.ctc_weight,
                     )
                 else:
                     loss, m = model.compute_loss(
@@ -264,11 +300,13 @@ def train(args: argparse.Namespace) -> Path:
                         phoneme_targets=ph_tgts,
                         phoneme_lengths=ph_lens,
                         inter_weight=args.inter_weight,
+                        ctc_weight=args.ctc_weight,
                     )
                 scaled_loss = loss / args.grad_accum
 
             scaled_loss.backward()
             ep_loss += m["loss"]
+            ep_rnnt += m["rnnt"]
             ep_ctc += m["ctc"]
             ep_inter += m["inter_ctc"]
             ep_cr += m["cr_ctc"]
@@ -301,6 +339,7 @@ def train(args: argparse.Namespace) -> Path:
             "step": global_step,
             "lr": cur_lr,
             "train_loss": round(ep_loss / max(n_batches, 1), 4),
+            "train_rnnt": round(ep_rnnt / max(n_batches, 1), 4),
             "train_ctc": round(ep_ctc / max(n_batches, 1), 4),
             "train_inter": round(ep_inter / max(n_batches, 1), 4),
             "train_cr": round(ep_cr / max(n_batches, 1), 4),
@@ -309,6 +348,8 @@ def train(args: argparse.Namespace) -> Path:
             "val_cer": round(val["cer"], 4),
             "elapsed_s": round(elapsed, 1),
         }
+        if "ctc_wer" in val:
+            row["val_ctc_wer"] = round(val["ctc_wer"], 4)
         with metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
@@ -333,10 +374,11 @@ def train(args: argparse.Namespace) -> Path:
         torch.save(ckpt_state, last_ckpt)
 
         star = " *" if is_best else ""
+        ctc_extra = f" (CTC {val['ctc_wer'] * 100:5.2f}%)" if "ctc_wer" in val else ""
         print(
             f"ep {epoch:3d}/{args.epochs} | step {global_step:5d} | lr {cur_lr:.2e} | "
             f"train {row['train_loss']:.3f} | val {val['loss']:.3f} | "
-            f"WER {val['wer'] * 100:5.2f}% | CER {val['cer'] * 100:5.2f}% | {elapsed:6.1f}s{star}"
+            f"WER {val['wer'] * 100:5.2f}%{ctc_extra} | CER {val['cer'] * 100:5.2f}% | {elapsed:6.1f}s{star}"
         )
         if epoch == 1 or epoch % args.log_samples_every == 0 or epoch == args.epochs:
             for ref, hyp in val["samples"][:2]:
@@ -372,6 +414,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--phoneme-interctc", action="store_true")
     p.add_argument("--phoneme-upsample", type=int, default=1, help="Temporal upsample for layer-4 phoneme head (e.g. 2 -> 40ms).")
     p.add_argument("--dual-speed", action="store_true", help="40ms layers 1..phoneme_layer -> 2x downsample -> 80ms deeper layers.")
+    p.add_argument("--transducer", action="store_true", help="Enable Hybrid Stateless Transducer (RNN-T) + CTC/InterCTC.")
+    p.add_argument("--transducer-pred-dim", type=int, default=192)
+    p.add_argument("--transducer-joiner-dim", type=int, default=256)
+    p.add_argument("--transducer-context-size", type=int, default=2)
+    p.add_argument("--ctc-weight", type=float, default=0.3, help="CTC+InterCTC weight in Hybrid Transducer loss (default 0.3).")
     p.add_argument("--cr-ctc-weight", type=float, default=0.0, help="CR-CTC consistency KL weight (e.g. 0.2; 0 disables).")
     p.add_argument("--ema-decay", type=float, default=0.0, help="EMA weight decay (e.g. 0.9998); 0 disables EMA.")
     p.add_argument("--save-every-epoch", action="store_true", help="Save bf16 epoch_NN.safetensors for post-hoc averaging.")

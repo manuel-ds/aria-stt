@@ -630,38 +630,86 @@ def export_corpus(data_dir: Path, out_path: Path, extra_yodas_texts: int = 0) ->
             lines.append(txt)
 
     if extra_yodas_texts > 0:
-        from datasets import load_dataset
-
+        seen_lines = set(lines)
+        added = 0
+        used_fast_parquet = False
         try:
-            ds = load_dataset(
-                "espnet/yodas-granary",
-                "Italian",
-                split="ast",
-                streaming=True,
-                columns=["text", "original_audio_id", "utt_id", "duration"],
-            )
-        except TypeError:
+            import pyarrow.parquet as pq
+            from huggingface_hub import HfFileSystem
+
+            fs = HfFileSystem()
+            shards = sorted(fs.glob("datasets/espnet/yodas-granary/Italian/ast-*.parquet"))
+            if shards:
+                used_fast_parquet = True
+                row_idx = 0
+                want_cols = ("text", "original_audio_id", "utt_id", "duration")
+                for shard in shards:
+                    if added >= extra_yodas_texts:
+                        break
+                    with fs.open(shard, "rb") as f:
+                        pf = pq.ParquetFile(f)
+                        avail = set(pf.schema_arrow.names)
+                        cols = [c for c in want_cols if c in avail]
+                        if "text" not in cols:
+                            continue
+                        table = pf.read(columns=cols)
+                    texts_col = table["text"].to_pylist()
+                    orig_ids = table["original_audio_id"].to_pylist() if "original_audio_id" in cols else None
+                    utt_ids = table["utt_id"].to_pylist() if "utt_id" in cols else None
+                    durs = table["duration"].to_pylist() if "duration" in cols else None
+                    for i, raw_val in enumerate(texts_col):
+                        idx = row_idx
+                        row_idx += 1
+                        if idx <= max_yodas_idx:
+                            continue
+                        if added >= extra_yodas_texts:
+                            break
+                        gkey = (
+                            str(orig_ids[i])
+                            if orig_ids is not None and orig_ids[i]
+                            else (str(utt_ids[i]) if utt_ids is not None and utt_ids[i] else str(idx))
+                        )
+                        if _hash_split(gkey) != "train":
+                            continue
+                        raw_txt = str(raw_val or "")
+                        if has_digits_or_symbols(raw_txt):
+                            continue
+                        txt = normalize_text(raw_txt)
+                        dur = float(durs[i] or 0.0) if durs is not None else 0.0
+                        if dur > 0.0 and not _is_clean_transcript(txt, dur):
+                            continue
+                        if len(txt) >= MIN_CHARS and txt not in seen_lines:
+                            seen_lines.add(txt)
+                            lines.append(txt)
+                            added += 1
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            print(f"   [warn] fast Parquet column-pruned read failed ({exc}); falling back to datasets streaming")
+            used_fast_parquet = False
+
+        if not used_fast_parquet:
+            from datasets import load_dataset
+
             ds = load_dataset("espnet/yodas-granary", "Italian", split="ast", streaming=True)
             ds = ds.remove_columns([c for c in ds.column_names if c not in ("text", "original_audio_id", "utt_id", "duration")])
-        added = 0
-        for idx, item in enumerate(ds):
-            if idx <= max_yodas_idx:
-                continue
-            if added >= extra_yodas_texts:
-                break
-            gkey = _first_field(item, ("original_audio_id", "utt_id"), default=str(idx))
-            if _hash_split(gkey) != "train":
-                continue
-            raw_txt = str(item.get("text") or "")
-            if has_digits_or_symbols(raw_txt):
-                continue
-            txt = normalize_text(raw_txt)
-            dur = float(item.get("duration") or 0.0)
-            if dur > 0.0 and not _is_clean_transcript(txt, dur):
-                continue
-            if len(txt) >= MIN_CHARS:
-                lines.append(txt)
-                added += 1
+            for idx, item in enumerate(ds):
+                if idx <= max_yodas_idx:
+                    continue
+                if added >= extra_yodas_texts:
+                    break
+                gkey = _first_field(item, ("original_audio_id", "utt_id"), default=str(idx))
+                if _hash_split(gkey) != "train":
+                    continue
+                raw_txt = str(item.get("text") or "")
+                if has_digits_or_symbols(raw_txt):
+                    continue
+                txt = normalize_text(raw_txt)
+                dur = float(item.get("duration") or 0.0)
+                if dur > 0.0 and not _is_clean_transcript(txt, dur):
+                    continue
+                if len(txt) >= MIN_CHARS and txt not in seen_lines:
+                    seen_lines.add(txt)
+                    lines.append(txt)
+                    added += 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

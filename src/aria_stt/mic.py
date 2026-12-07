@@ -18,7 +18,7 @@ import torch
 
 from aria_stt.audio import SR, LogMelSpectrogram, resample
 from aria_stt.dataset import load_mel_stats
-from aria_stt.decode import CTCDecoder
+from aria_stt.decode import CTCDecoder, TransducerDecoder
 from aria_stt.model import load_model
 from aria_stt.text import Tokenizer
 
@@ -229,15 +229,26 @@ def run_server(
     open_browser: bool = True,
     lm_path: Path | None = None,
     beam_width: int = 32,
+    lm_alpha: float = 0.35,
+    lm_beta: float = 1.0,
+    decode_mode: str = "auto",
+    transducer_beam: int = 1,
 ) -> None:
     torch.set_num_threads(threads)
     run_dir = model_path.parent
     tokenizer = Tokenizer.load(run_dir / "tokenizer.json")
-    decoder = CTCDecoder(tokenizer, lm_path=lm_path, beam_width=beam_width)
     mel_mean, mel_std = load_mel_stats(run_dir)
     mel_fn = LogMelSpectrogram()
     mel_fn.set_stats(mel_mean, mel_std)
     model = load_model(model_path, map_location="cpu")
+
+    use_transducer = (decode_mode == "transducer") or (
+        decode_mode == "auto" and model.c.transducer and lm_path is None
+    )
+    ctc_decoder = None if use_transducer else CTCDecoder(
+        tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta
+    )
+    rnnt_decoder = TransducerDecoder(tokenizer, beam_size=transducer_beam) if use_transducer else None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -270,7 +281,11 @@ def run_server(
                 with torch.inference_mode():
                     mel, ml = mel_fn(torch.from_numpy(wav).unsqueeze(0))
                     out = model(mel, ml)
-                    text = decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
+                    if rnnt_decoder is not None:
+                        text = rnnt_decoder.decode_hidden(model, out["hidden"], out["lengths"])[0]  # type: ignore[arg-type]
+                    else:
+                        assert ctc_decoder is not None
+                        text = ctc_decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
             elapsed = time.perf_counter() - t0
             rtfx = dur / max(elapsed, 1e-9)
             print(f"[{dur:.2f}s -> {elapsed * 1000:.0f} ms, {rtfx:.1f}x RT] {text or '(silenzio)'}", flush=True)
@@ -286,7 +301,12 @@ def run_server(
             self.wfile.write(payload)
 
     url = f"http://{host}:{port}"
-    lm_note = f", lm={lm_path.name}" if lm_path else ", greedy"
+    if use_transducer:
+        lm_note = f", transducer (beam={transducer_beam})"
+    elif lm_path:
+        lm_note = f", ctc+lm={lm_path.name} (alpha={lm_alpha}, beta={lm_beta})"
+    else:
+        lm_note = ", ctc greedy"
     print(f"Aria-STT Live Mic pronto su {url} (modello: {model_path}{lm_note}, CPU threads={threads})")
     print("Premi Ctrl+C per chiudere.")
     if open_browser:
@@ -299,6 +319,10 @@ def main() -> None:
     p.add_argument("--model", type=Path, default=Path("runs/pilot_v0_phonemes/best.safetensors"))
     p.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA model for CTC beam search.")
     p.add_argument("--beam-width", type=int, default=32)
+    p.add_argument("--lm-alpha", type=float, default=0.35)
+    p.add_argument("--lm-beta", type=float, default=1.0)
+    p.add_argument("--decode-mode", choices=("auto", "transducer", "ctc"), default="auto")
+    p.add_argument("--transducer-beam", type=int, default=1)
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--threads", type=int, default=2)
@@ -312,6 +336,10 @@ def main() -> None:
         open_browser=not args.no_browser,
         lm_path=args.lm,
         beam_width=args.beam_width,
+        lm_alpha=args.lm_alpha,
+        lm_beta=args.lm_beta,
+        decode_mode=args.decode_mode,
+        transducer_beam=args.transducer_beam,
     )
 
 

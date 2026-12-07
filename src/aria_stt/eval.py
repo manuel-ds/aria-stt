@@ -16,7 +16,7 @@ import torch
 
 from aria_stt.audio import SR, LogMelSpectrogram, read_audio
 from aria_stt.dataset import load_mel_stats, read_manifest
-from aria_stt.decode import CTCDecoder
+from aria_stt.decode import CTCDecoder, TransducerDecoder
 from aria_stt.model import count_parameters, load_model
 from aria_stt.text import Tokenizer, cer_counts, edit_ops, wer_counts
 
@@ -32,23 +32,44 @@ def evaluate_checkpoint(
     report_path: Path | None = None,
     lm_path: Path | None = None,
     beam_width: int = 32,
-    lm_alpha: float = 0.5,
+    lm_alpha: float = 0.35,
     lm_beta: float = 1.0,
+    decode_mode: str = "auto",
+    transducer_beam: int = 1,
+    blank_penalty: float = 0.0,
 ) -> dict:
     if device == "cpu":
         torch.set_num_threads(threads)
-        torch.set_num_interop_threads(1)
+        if torch.get_num_interop_threads() != 1:
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
 
     run_dir = model_path.parent
     tok_path = run_dir / "tokenizer.json" if (run_dir / "tokenizer.json").exists() else data_dir / "tokenizer.json"
     stats_dir = run_dir if (run_dir / "mel_stats.json").exists() else data_dir
 
     tokenizer = Tokenizer.load(tok_path)
-    decoder = CTCDecoder(tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta)
     mel_mean, mel_std = load_mel_stats(stats_dir)
     mel_fn = LogMelSpectrogram().to(device)
     mel_fn.set_stats(mel_mean, mel_std)
     model = load_model(model_path, map_location=device).to(device)
+
+    use_transducer = (decode_mode == "transducer") or (
+        decode_mode == "auto" and model.c.transducer and lm_path is None
+    )
+    if use_transducer and not model.c.transducer:
+        raise SystemExit("Requested --decode-mode transducer, but checkpoint has transducer=False.")
+
+    ctc_decoder = None if use_transducer else CTCDecoder(
+        tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta
+    )
+    rnnt_decoder = (
+        TransducerDecoder(tokenizer, beam_size=transducer_beam, blank_penalty=blank_penalty)
+        if use_transducer
+        else None
+    )
 
     rows = [
         r
@@ -60,13 +81,19 @@ def evaluate_checkpoint(
     if not rows:
         raise SystemExit(f"No clips found for split={split!r}, source={source!r} in {data_dir}")
 
+    def _decode(out: dict[str, object]) -> str:
+        if rnnt_decoder is not None:
+            return rnnt_decoder.decode_hidden(model, out["hidden"], out["lengths"])[0]  # type: ignore[arg-type]
+        assert ctc_decoder is not None
+        return ctc_decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
+
     # Untimed warm-up on first 2 clips
     for r in rows[: min(2, len(rows))]:
         w = torch.from_numpy(read_audio(data_dir / r["audio"], target_sr=SR)).unsqueeze(0).to(device)
         with torch.inference_mode():
             mel, ml = mel_fn(w)
             out = model(mel, ml)
-            _ = decoder.decode_logits(out["logits"], out["lengths"])  # type: ignore[arg-type]
+            _ = _decode(out)
 
     total_audio_s = 0.0
     total_infer_s = 0.0
@@ -83,7 +110,7 @@ def evaluate_checkpoint(
         with torch.inference_mode():
             mel, ml = mel_fn(w_t)
             out = model(mel, ml)
-            hyp = decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
+            hyp = _decode(out)
         dt = time.perf_counter() - t0
 
         total_audio_s += dur
@@ -116,8 +143,9 @@ def evaluate_checkpoint(
     worst = sorted(scored_rows, key=lambda x: x["wer"], reverse=True)[:15]
     report = {
         "model": str(model_path),
-        "lm": str(lm_path) if lm_path else None,
-        "beam_width": beam_width if lm_path else 1,
+        "decode_mode": "transducer" if use_transducer else "ctc",
+        "lm": str(lm_path) if (lm_path and not use_transducer) else None,
+        "beam_width": transducer_beam if use_transducer else (beam_width if lm_path else 1),
         "params": count_parameters(model),
         "split": split,
         "source": source or "all",
@@ -136,8 +164,9 @@ def evaluate_checkpoint(
         "worst_examples": worst,
     }
 
+    mode_tag = f"transducer/b{transducer_beam}" if use_transducer else ("ctc+lm" if lm_path else "ctc")
     print(
-        f"[{report['source']}/{split}] clips={len(rows)} | WER={wer_val * 100:.2f}% "
+        f"[{report['source']}/{split} ({mode_tag})] clips={len(rows)} | WER={wer_val * 100:.2f}% "
         f"(S={tot_s} D={tot_d} I={tot_i} / {tot_words}) | CER={cer_val * 100:.2f}% | "
         f"RTFx={rtfx:.1f}x ({device}, threads={threads})"
     )
@@ -158,10 +187,13 @@ def main() -> None:
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--max-samples", type=int, default=-1)
     p.add_argument("--report", type=Path, default=None)
-    p.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA 4-gram model for beam search.")
+    p.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA 4-gram model for CTC beam search.")
     p.add_argument("--beam-width", type=int, default=32)
-    p.add_argument("--lm-alpha", type=float, default=0.5)
+    p.add_argument("--lm-alpha", type=float, default=0.35)
     p.add_argument("--lm-beta", type=float, default=1.0)
+    p.add_argument("--decode-mode", choices=("auto", "transducer", "ctc"), default="auto")
+    p.add_argument("--transducer-beam", type=int, default=1, help="Beam size for Transducer decoding (1=greedy, 4=beam).")
+    p.add_argument("--blank-penalty", type=float, default=0.0, help="Optional blank logit penalty for Transducer decoding.")
     args = p.parse_args()
     evaluate_checkpoint(
         args.model,
@@ -176,6 +208,9 @@ def main() -> None:
         beam_width=args.beam_width,
         lm_alpha=args.lm_alpha,
         lm_beta=args.lm_beta,
+        decode_mode=args.decode_mode,
+        transducer_beam=args.transducer_beam,
+        blank_penalty=args.blank_penalty,
     )
 
 

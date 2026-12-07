@@ -21,6 +21,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from aria_stt.text import BLANK_ID, Tokenizer
+from aria_stt.transducer import (
+    StatelessPredictor,
+    TransducerJoiner,
+    compute_rnnt_with_silence,
+)
 
 
 @dataclass
@@ -37,6 +42,10 @@ class Config:
     phoneme_vocab_size: int = 0  # >0: first InterCTC layer predicts phonemes (2-stage ablation)
     phoneme_upsample: int = 1  # >1: temporal upsample factor (e.g. 2 -> 40 ms) for phoneme InterCTC head
     dual_speed: bool = False  # True: 4x (40 ms) layers 1..phoneme_layer -> 2x downsample -> 8x (80 ms) deeper layers
+    transducer: bool = False  # True: Hybrid Stateless Transducer (RNN-T) + CTC/InterCTC
+    transducer_pred_dim: int = 192
+    transducer_joiner_dim: int = 256
+    transducer_context_size: int = 2
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -279,6 +288,24 @@ class AriaSTT(nn.Module):
         has_token_inter = any(l != self.phoneme_layer for l in self.inter_layers)
         self.inter_back = nn.Linear(c.vocab_size + 1, c.d_model) if has_token_inter else None
 
+        if c.transducer:
+            self.predictor: StatelessPredictor | None = StatelessPredictor(
+                vocab_size=c.vocab_size,
+                pred_dim=c.transducer_pred_dim,
+                context_size=c.transducer_context_size,
+                dropout=c.dropout,
+            )
+            self.joiner: TransducerJoiner | None = TransducerJoiner(
+                d_model=c.d_model,
+                pred_dim=c.transducer_pred_dim,
+                joiner_dim=c.transducer_joiner_dim,
+                vocab_size=c.vocab_size,
+                dropout=c.dropout,
+            )
+        else:
+            self.predictor = None
+            self.joiner = None
+
     def forward(
         self, mel: torch.Tensor, mel_lengths: torch.Tensor | None = None
     ) -> dict[str, object]:
@@ -402,14 +429,27 @@ class AriaSTT(nn.Module):
         phoneme_targets: torch.Tensor | None = None,
         phoneme_lengths: torch.Tensor | None = None,
         inter_weight: float = 0.3,
+        ctc_weight: float = 0.3,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Computes main CTC loss + Self-Conditioned InterCTC auxiliary losses."""
+        """Computes main CTC loss (+ InterCTC), or Hybrid Stateless Transducer + CTC/InterCTC when enabled."""
         out = self.forward(mel, mel_lengths)
-        total, main_loss, aux_mean = self._loss_from_out(
+        ctc_total, main_loss, aux_mean = self._loss_from_out(
             out, targets, target_lengths, phoneme_targets, phoneme_lengths, inter_weight
         )
+        if self.predictor is not None and self.joiner is not None:
+            hidden: torch.Tensor = out["hidden"]  # type: ignore[assignment]
+            out_lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
+            rnnt_loss = compute_rnnt_with_silence(
+                self.predictor, self.joiner, hidden, out_lengths, targets, target_lengths
+            )
+            total = (1.0 - ctc_weight) * rnnt_loss + ctc_weight * ctc_total
+            rnnt_val = float(rnnt_loss.item())
+        else:
+            total = ctc_total
+            rnnt_val = 0.0
         metrics = {
             "loss": float(total.item()),
+            "rnnt": rnnt_val,
             "ctc": float(main_loss.item()),
             "inter_ctc": float(aux_mean.item()),
             "cr_ctc": 0.0,
@@ -427,11 +467,13 @@ class AriaSTT(nn.Module):
         phoneme_lengths: torch.Tensor | None = None,
         inter_weight: float = 0.3,
         cr_weight: float = 0.2,
+        ctc_weight: float = 0.3,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Consistency-Regularized CTC (Yao et al., ICLR 2025) over two SpecAugment views.
 
-        Runs a single fused [2B, T, n_mels] forward pass, averages CTC+InterCTC across both views,
-        and adds symmetric stop-gradient KL divergence on valid frames of the final logits.
+        Runs a single fused [2B, T, n_mels] forward pass, averages CTC+InterCTC (and RNN-T when
+        `transducer=True`) across both views, and adds symmetric stop-gradient KL divergence on
+        valid frames of the final CTC logits.
         """
         bsz = mel_a.shape[0]
         mel_cat = torch.cat([mel_a, mel_b], dim=0)
@@ -462,9 +504,25 @@ class AriaSTT(nn.Module):
         cr_per_item = (0.5 * (kl_ab + kl_ba) * valid).sum(dim=1) / lens.clamp_min(1).float()
         cr_loss = cr_per_item.mean()
 
-        total = ctc_total + cr_weight * cr_loss
+        if self.predictor is not None and self.joiner is not None:
+            hidden: torch.Tensor = out["hidden"]  # type: ignore[assignment]
+            # Evaluate views A & B separately to halve peak 4D joiner memory
+            rnnt_a = compute_rnnt_with_silence(
+                self.predictor, self.joiner, hidden[:bsz], lens, targets, target_lengths
+            )
+            rnnt_b = compute_rnnt_with_silence(
+                self.predictor, self.joiner, hidden[bsz:], lens, targets, target_lengths
+            )
+            rnnt_loss = 0.5 * (rnnt_a + rnnt_b)
+            total = (1.0 - ctc_weight) * rnnt_loss + ctc_weight * ctc_total + cr_weight * cr_loss
+            rnnt_val = float(rnnt_loss.item())
+        else:
+            total = ctc_total + cr_weight * cr_loss
+            rnnt_val = 0.0
+
         metrics = {
             "loss": float(total.item()),
+            "rnnt": rnnt_val,
             "ctc": float(main_loss.item()),
             "inter_ctc": float(aux_mean.item()),
             "cr_ctc": float(cr_loss.item()),
@@ -480,6 +538,29 @@ class AriaSTT(nn.Module):
         lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
         pred_ids = logits.argmax(dim=-1)  # [B, T_out]
         return [tokenizer.ctc_collapse(pred_ids[b, : int(lengths[b].item())].tolist()) for b in range(pred_ids.shape[0])]
+
+    @torch.inference_mode()
+    def transcribe_transducer(
+        self,
+        mel: torch.Tensor,
+        mel_lengths: torch.Tensor | None,
+        tokenizer: Tokenizer,
+        beam_size: int = 1,
+        max_symbols_per_step: int = 5,
+        blank_penalty: float = 0.0,
+    ) -> list[str]:
+        from aria_stt.decode import TransducerDecoder
+
+        out = self.forward(mel, mel_lengths)
+        hidden: torch.Tensor = out["hidden"]  # type: ignore[assignment]
+        lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
+        dec = TransducerDecoder(
+            tokenizer,
+            beam_size=beam_size,
+            max_symbols_per_step=max_symbols_per_step,
+            blank_penalty=blank_penalty,
+        )
+        return dec.decode_hidden(self, hidden, lengths)
 
 
 def count_parameters(model: nn.Module) -> int:
