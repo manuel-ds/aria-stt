@@ -48,7 +48,7 @@ def test_streaming_log_mel_matches_offline_bit_for_bit():
 
 
 def test_dual_speed_and_standard_streaming_chunk_parity():
-    """Incremental O(1) `forward_chunk` must match full-utterance chunked `forward` across cache eviction."""
+    """Incremental O(1) `forward_chunk` must match full-utterance Emformer/chunked `forward` across cache eviction."""
     torch.manual_seed(0)
     for dual_speed in (True, False):
         cfg = Config(
@@ -65,28 +65,83 @@ def test_dual_speed_and_standard_streaming_chunk_parity():
         )
         model = AriaSTT(cfg).eval()
 
-        for chunk_size, left_chunks, num_chunks in ((4, 2, 6), (8, 3, 5)):
-            t_mel = num_chunks * 8 * chunk_size
+        for chunk_size, right_ctx, left_chunks, num_chunks in (
+            (4, 0, 2, 6),
+            (6, 2, 3, 6),
+            (4, 2, 2, 6),
+        ):
+            # Include trailing `right_ctx` lookahead frames so every chunk has full real lookahead
+            t_mel = 8 * (num_chunks * chunk_size + right_ctx)
             mel = torch.randn(1, t_mel, cfg.n_mels)
             mel_lens = torch.tensor([t_mel], dtype=torch.long)
 
             with torch.inference_mode():
-                offline = model(mel, mel_lens, chunk_size=chunk_size, left_chunks=left_chunks)["logits"]
+                offline = model(
+                    mel, mel_lens, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_ctx
+                )["logits"][:, : num_chunks * chunk_size, :]
 
                 cache = model.init_stream_cache(batch_size=1, chunk_size=chunk_size, left_chunks=left_chunks)
                 chunks_out: list[torch.Tensor] = []
                 for c_idx in range(num_chunks):
-                    c_mel = mel[:, c_idx * 8 * chunk_size : (c_idx + 1) * 8 * chunk_size, :]
-                    c_logits, cache = model.forward_chunk(c_mel, cache)
+                    start = c_idx * 8 * chunk_size
+                    c_mel = mel[:, start : start + 8 * (chunk_size + right_ctx), :]
+                    c_logits, cache = model.forward_chunk(c_mel, cache, right_context=right_ctx)
                     chunks_out.append(c_logits)
                 streamed = torch.cat(chunks_out, dim=1)
 
             assert streamed.shape == offline.shape
             max_diff = (streamed - offline).abs().max().item()
             assert max_diff < 1e-4, (
-                f"Streaming mismatch (dual_speed={dual_speed}, C={chunk_size}, L={left_chunks}): "
+                f"Streaming mismatch (dual_speed={dual_speed}, C={chunk_size}, R={right_ctx}, L={left_chunks}): "
                 f"max_diff={max_diff}"
             )
+
+
+def test_emformer_strict_zero_multihop_future_leakage_and_padded_batch_safety():
+    """Perturbing audio strictly beyond `(c+1)*C + R` must have ZERO effect on chunk `c` across all layers."""
+    torch.manual_seed(11)
+    cfg = Config(
+        vocab_size=48,
+        d_model=64,
+        n_layers=6,
+        n_heads=4,
+        conv_kernel=9,
+        dropout=0.0,
+        interctc_layers=(2, 4),
+        phoneme_vocab_size=35,
+        dual_speed=True,
+        causal_conv=True,
+        mel_pad_mode="constant",
+    )
+    model = AriaSTT(cfg).eval()
+    chunk_size, right_ctx, left_chunks = 6, 2, 3
+    t_mel = 8 * (4 * chunk_size + right_ctx)
+    mel_a = torch.randn(1, t_mel, cfg.n_mels)
+    mel_b = mel_a.clone()
+    # Perturb everything strictly past chunk 0's lookahead boundary: frame 8*(C + R) = 64 onward
+    mel_b[:, 8 * (chunk_size + right_ctx) :, :] += 10.0
+
+    with torch.inference_mode():
+        out_a = model(mel_a, torch.tensor([t_mel]), chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_ctx)["logits"]
+        out_b = model(mel_b, torch.tensor([t_mel]), chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_ctx)["logits"]
+    # Chunk 0 logits [0 : C] must be strictly invariant to any future perturbation beyond C + R!
+    leak = (out_a[0, :chunk_size] - out_b[0, :chunk_size]).abs().max().item()
+    assert leak < 1e-5, f"Multi-hop future leakage detected: max_diff={leak}"
+
+    # Padded batch safety regression test (long clip + very short silence clip with bounded left_chunks)
+    model.train()
+    mel_mix = torch.randn(2, 240, cfg.n_mels)
+    mel_lens = torch.tensor([240, 24], dtype=torch.long)
+    targets = torch.tensor([1, 5, 8, 3], dtype=torch.long)
+    target_lens = torch.tensor([4, 0], dtype=torch.long)
+    loss, _ = model.compute_loss(
+        mel_mix, mel_lens, targets, target_lens, chunk_size=4, left_chunks=2, right_context=2
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    for p in model.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
 
 
 def test_streaming_onnx_export_fp32_and_int8_parity(tmp_path: Path):
@@ -102,12 +157,15 @@ def test_streaming_onnx_export_fp32_and_int8_parity(tmp_path: Path):
         phoneme_vocab_size=35,
         dual_speed=True,
         causal_conv=True,
+        mel_pad_mode="constant",
     )
     model = AriaSTT(cfg).eval()
     ckpt = tmp_path / "stream.safetensors"
     save_model(model, ckpt, dtype=torch.bfloat16)
 
-    res = export_streaming_onnx(ckpt, out_dir=tmp_path / "onnx", chunk_size=4, left_chunks=2, quantize=True)
+    res = export_streaming_onnx(
+        ckpt, out_dir=tmp_path / "onnx", chunk_size=6, left_chunks=3, right_context=2, quantize=True
+    )
     assert Path(res["fp32_path"]).exists()  # type: ignore[arg-type]
     assert Path(res["int8_path"]).exists()  # type: ignore[arg-type]
     assert res["int8_mb"] < res["fp32_mb"]  # type: ignore[operator]

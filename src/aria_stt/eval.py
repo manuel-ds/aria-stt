@@ -39,6 +39,7 @@ def evaluate_checkpoint(
     blank_penalty: float = 0.0,
     chunk_size: int | None = None,
     left_chunks: int | None = None,
+    right_context: int = 0,
 ) -> dict:
     if device == "cpu":
         torch.set_num_threads(threads)
@@ -54,9 +55,9 @@ def evaluate_checkpoint(
 
     tokenizer = Tokenizer.load(tok_path)
     mel_mean, mel_std = load_mel_stats(stats_dir)
-    mel_fn = LogMelSpectrogram().to(device)
-    mel_fn.set_stats(mel_mean, mel_std)
     model = load_model(model_path, map_location=device).to(device)
+    mel_fn = LogMelSpectrogram(pad_mode=model.c.mel_pad_mode).to(device)
+    mel_fn.set_stats(mel_mean, mel_std)
 
     use_transducer = (decode_mode == "transducer") or (
         decode_mode == "auto" and model.c.transducer and lm_path is None
@@ -94,7 +95,7 @@ def evaluate_checkpoint(
         w = torch.from_numpy(read_audio(data_dir / r["audio"], target_sr=SR)).unsqueeze(0).to(device)
         with torch.inference_mode():
             mel, ml = mel_fn(w)
-            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks)
+            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context)
             _ = _decode(out)
 
     total_audio_s = 0.0
@@ -111,7 +112,7 @@ def evaluate_checkpoint(
         t0 = time.perf_counter()
         with torch.inference_mode():
             mel, ml = mel_fn(w_t)
-            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks)
+            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context)
             hyp = _decode(out)
         dt = time.perf_counter() - t0
 
@@ -148,6 +149,7 @@ def evaluate_checkpoint(
         "decode_mode": "transducer" if use_transducer else "ctc",
         "chunk_size": chunk_size,
         "left_chunks": left_chunks,
+        "right_context": right_context,
         "lm": str(lm_path) if (lm_path and not use_transducer) else None,
         "beam_width": transducer_beam if use_transducer else (beam_width if lm_path else 1),
         "params": count_parameters(model),
@@ -198,8 +200,9 @@ def main() -> None:
     p.add_argument("--decode-mode", choices=("auto", "transducer", "ctc"), default="auto")
     p.add_argument("--transducer-beam", type=int, default=1, help="Beam size for Transducer decoding (1=greedy, 4=beam).")
     p.add_argument("--blank-penalty", type=float, default=0.0, help="Optional blank logit penalty for Transducer decoding.")
-    p.add_argument("--chunk-size", type=int, default=None, help="Optional 80ms streaming chunk size (e.g. 8=640ms).")
+    p.add_argument("--chunk-size", type=int, default=None, help="Optional 80ms streaming chunk size (e.g. 6=480ms).")
     p.add_argument("--left-chunks", type=int, default=None, help="Optional bounded left chunks for streaming eval (e.g. 4).")
+    p.add_argument("--right-context", type=int, default=0, help="Optional Emformer 80ms right-context lookahead (e.g. 2=160ms).")
     args = p.parse_args()
     evaluate_checkpoint(
         args.model,
@@ -219,6 +222,7 @@ def main() -> None:
         blank_penalty=args.blank_penalty,
         chunk_size=args.chunk_size,
         left_chunks=args.left_chunks,
+        right_context=args.right_context,
     )
 
 

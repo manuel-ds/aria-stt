@@ -39,9 +39,10 @@ class _AriaCTCOnnxWrapper(nn.Module):
 class _AriaStreamingOnnxWrapper(nn.Module):
     """Flat-IO wrapper exposing `forward_chunk` with explicit fixed-shape O(1) caches for ONNX export."""
 
-    def __init__(self, model: AriaSTT) -> None:
+    def __init__(self, model: AriaSTT, right_context: int = 0) -> None:
         super().__init__()
         self.model = model
+        self.right_context = right_context
         self.cache_keys = (
             ("sub1", "sub2", "down", "k_fast", "v_fast", "k_slow", "v_slow", "conv", "offset")
             if model.c.dual_speed
@@ -50,7 +51,7 @@ class _AriaStreamingOnnxWrapper(nn.Module):
 
     def forward(self, mel_chunk: torch.Tensor, *cache_tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
         cache = dict(zip(self.cache_keys, cache_tensors))
-        logits, new_cache = self.model.forward_chunk(mel_chunk, cache)
+        logits, new_cache = self.model.forward_chunk(mel_chunk, cache, right_context=self.right_context)
         return (logits, *(new_cache[k] for k in self.cache_keys))
 
 
@@ -208,27 +209,30 @@ def export_onnx(
 def verify_streaming_onnx_parity(
     model: AriaSTT,
     onnx_path: Path,
-    chunk_size: int = 8,
+    chunk_size: int = 6,
     left_chunks: int = 4,
+    right_context: int = 2,
     num_chunks: int = 6,
 ) -> dict[str, float]:
     """Verifies multi-chunk sequential parity (including KV-cache eviction past `left_chunks`) vs PyTorch."""
     sess = _make_ort_session(onnx_path, threads=1)
-    wrapper = _AriaStreamingOnnxWrapper(model)
+    wrapper = _AriaStreamingOnnxWrapper(model, right_context=right_context)
     cache_keys = wrapper.cache_keys
     pt_cache = model.init_stream_cache(batch_size=1, chunk_size=chunk_size, left_chunks=left_chunks)
     ort_cache = {k: v.numpy() for k, v in pt_cache.items()}
 
     gen = torch.Generator().manual_seed(321)
+    full_mel = torch.randn(1, 8 * (num_chunks * chunk_size + right_context), model.c.n_mels, generator=gen, dtype=torch.float32)
     max_diff = 0.0
     mean_diffs: list[float] = []
     same_argmax = 0
     total_frames = 0
 
     with torch.inference_mode():
-        for _ in range(num_chunks):
-            mel_chunk = torch.randn(1, 8 * chunk_size, model.c.n_mels, generator=gen, dtype=torch.float32)
-            pt_logits, pt_cache = model.forward_chunk(mel_chunk, pt_cache)
+        for c_idx in range(num_chunks):
+            start = c_idx * 8 * chunk_size
+            mel_chunk = full_mel[:, start : start + 8 * (chunk_size + right_context), :]
+            pt_logits, pt_cache = model.forward_chunk(mel_chunk, pt_cache, right_context=right_context)
             ort_inputs = {"mel_chunk": mel_chunk.numpy(), **ort_cache}
             ort_outs = sess.run(None, ort_inputs)
             ort_logits = ort_outs[0]
@@ -250,8 +254,9 @@ def verify_streaming_onnx_parity(
 def export_streaming_onnx(
     model_path: Path,
     out_dir: Path | None = None,
-    chunk_size: int = 8,
+    chunk_size: int = 6,
     left_chunks: int = 4,
+    right_context: int = 2,
     opset: int = 17,
     quantize: bool = True,
 ) -> dict[str, object]:
@@ -263,10 +268,10 @@ def export_streaming_onnx(
     model = load_model(model_path, map_location="cpu").float().eval()
     if not model.c.causal_conv:
         raise ValueError("Streaming ONNX export requires a checkpoint with Config(causal_conv=True).")
-    wrapper = _AriaStreamingOnnxWrapper(model).eval()
+    wrapper = _AriaStreamingOnnxWrapper(model, right_context=right_context).eval()
     cache_keys = wrapper.cache_keys
     init_cache = model.init_stream_cache(batch_size=1, chunk_size=chunk_size, left_chunks=left_chunks)
-    dummy_chunk = torch.randn(1, 8 * chunk_size, model.c.n_mels, dtype=torch.float32)
+    dummy_chunk = torch.randn(1, 8 * (chunk_size + right_context), model.c.n_mels, dtype=torch.float32)
 
     fp32_path = out_dir / "model_stream_fp32.onnx"
     input_names = ["mel_chunk", *cache_keys]
@@ -291,7 +296,9 @@ def export_streaming_onnx(
     onnx.save_model(proto, str(fp32_path), save_as_external_data=False)
 
     fp32_mb = fp32_path.stat().st_size / 1e6
-    fp32_stats = verify_streaming_onnx_parity(model, fp32_path, chunk_size=chunk_size, left_chunks=left_chunks)
+    fp32_stats = verify_streaming_onnx_parity(
+        model, fp32_path, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context
+    )
     print(
         f"[stream fp32] {fp32_path} ({fp32_mb:.2f} MB) | "
         f"max_diff={fp32_stats['max_abs_diff']:.2e}, argmax_agree={fp32_stats['argmax_agreement'] * 100:.2f}%"
@@ -321,7 +328,9 @@ def export_streaming_onnx(
             prep_path.unlink()
 
         int8_mb = int8_path.stat().st_size / 1e6
-        int8_stats = verify_streaming_onnx_parity(model, int8_path, chunk_size=chunk_size, left_chunks=left_chunks)
+        int8_stats = verify_streaming_onnx_parity(
+            model, int8_path, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context
+        )
         print(
             f"[stream int8] {int8_path} ({int8_mb:.2f} MB, {fp32_mb / max(int8_mb, 1e-6):.2f}x smaller) | "
             f"max_diff={int8_stats['max_abs_diff']:.2e}, argmax_agree={int8_stats['argmax_agreement'] * 100:.2f}%"
@@ -345,8 +354,9 @@ def main() -> None:
     p.add_argument("--no-quantize", action="store_true", help="Export fp32 ONNX only.")
     p.add_argument("--exclude-ctc-head", action="store_true", help="Keep ctc_head in fp32 during dynamic int8 quantization.")
     p.add_argument("--streaming", action="store_true", help="Export O(1) cache-aware streaming forward_chunk graph.")
-    p.add_argument("--chunk-size", type=int, default=8, help="80ms streaming chunk size (default 8 = 640 ms).")
-    p.add_argument("--left-chunks", type=int, default=4, help="Bounded past chunks in KV cache (default 4 = 2.56 s).")
+    p.add_argument("--chunk-size", type=int, default=6, help="80ms streaming core chunk size (default 6 = 480 ms).")
+    p.add_argument("--left-chunks", type=int, default=4, help="Bounded past chunks in KV cache (default 4).")
+    p.add_argument("--right-context", type=int, default=2, help="80ms Emformer right-context lookahead (default 2 = 160 ms).")
     args = p.parse_args()
     if args.streaming:
         export_streaming_onnx(
@@ -354,6 +364,7 @@ def main() -> None:
             out_dir=args.out_dir,
             chunk_size=args.chunk_size,
             left_chunks=args.left_chunks,
+            right_context=args.right_context,
             opset=args.opset,
             quantize=not args.no_quantize,
         )

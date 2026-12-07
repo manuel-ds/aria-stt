@@ -238,9 +238,9 @@ def run_server(
     run_dir = model_path.parent
     tokenizer = Tokenizer.load(run_dir / "tokenizer.json")
     mel_mean, mel_std = load_mel_stats(run_dir)
-    mel_fn = LogMelSpectrogram()
-    mel_fn.set_stats(mel_mean, mel_std)
     model = load_model(model_path, map_location="cpu")
+    mel_fn = LogMelSpectrogram(pad_mode=model.c.mel_pad_mode)
+    mel_fn.set_stats(mel_mean, mel_std)
 
     use_transducer = (decode_mode == "transducer") or (
         decode_mode == "auto" and model.c.transducer and lm_path is None

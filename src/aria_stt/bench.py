@@ -94,9 +94,9 @@ class AriaEngine:
             alpha=0.35,
             beta=1.0,
         )
-        self.mel_fn = LogMelSpectrogram()
-        self.mel_fn.set_stats(*load_mel_stats(run_dir))
         self.model = load_model(model_path, map_location="cpu").eval()
+        self.mel_fn = LogMelSpectrogram(pad_mode=self.model.c.mel_pad_mode)
+        self.mel_fn.set_stats(*load_mel_stats(run_dir))
         stem = model_path.stem if model_path.stem != "best" else run_dir.name
         self.name = f"aria-{stem}" + ("-lm" if lm_path else "")
         self.meta = {

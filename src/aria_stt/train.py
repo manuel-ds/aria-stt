@@ -52,10 +52,23 @@ def _cosine_lr(step: int, total_steps: int, warmup_steps: int, max_lr: float, mi
     return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def _build_phoneme_vocab(data_dir: Path) -> dict[str, int]:
+def _load_or_build_phoneme_vocab(data_dir: Path, out_dir: Path) -> dict[str, int]:
+    """Loads persisted `phoneme_vocab.json` if present, otherwise builds from train split and saves it."""
+    for candidate in (out_dir / "phoneme_vocab.json", data_dir / "phoneme_vocab.json"):
+        if candidate.exists():
+            vocab = {str(k): int(v) for k, v in json.loads(candidate.read_text(encoding="utf-8")).items()}
+            out_path = out_dir / "phoneme_vocab.json"
+            if candidate != out_path:
+                out_path.write_text(json.dumps(vocab, ensure_ascii=False, indent=1), encoding="utf-8")
+            return vocab
     rows = read_manifest(data_dir)
     syms = sorted({p for r in rows if r["split"] == "train" and not r.get("discarded") for p in r.get("phonemes", [])})
-    return {p: i + 1 for i, p in enumerate(syms)}  # 0 reserved for CTC blank
+    vocab = {p: i + 1 for i, p in enumerate(syms)}  # 0 reserved for CTC blank
+    if vocab:
+        payload = json.dumps(vocab, ensure_ascii=False, indent=1)
+        (data_dir / "phoneme_vocab.json").write_text(payload, encoding="utf-8")
+        (out_dir / "phoneme_vocab.json").write_text(payload, encoding="utf-8")
+    return vocab
 
 
 @torch.inference_mode()
@@ -68,6 +81,7 @@ def evaluate_split(
     use_bf16: bool = False,
     chunk_size: int | None = None,
     left_chunks: int | None = None,
+    right_context: int = 0,
 ) -> dict:
     model.eval()
     refs: list[str] = []
@@ -86,7 +100,13 @@ def evaluate_split(
 
         mel, mel_lens = mel_fn(wav, wav_lens)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(mel, mel_lens, chunk_size=chunk_size, left_chunks=left_chunks)
+            out = model(
+                mel,
+                mel_lens,
+                chunk_size=chunk_size,
+                left_chunks=left_chunks,
+                right_context=right_context,
+            )
             logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
             out_lens: torch.Tensor = out["lengths"]  # type: ignore[assignment]
             if is_transducer and rnnt_dec is not None:
@@ -140,7 +160,7 @@ def train(args: argparse.Namespace) -> Path:
     shutil.copy2(data_dir / "tokenizer.json", out_dir / "tokenizer.json")
     shutil.copy2(data_dir / "mel_stats.json", out_dir / "mel_stats.json")
 
-    phoneme_vocab = _build_phoneme_vocab(data_dir) if args.phoneme_interctc else None
+    phoneme_vocab = _load_or_build_phoneme_vocab(data_dir, out_dir) if args.phoneme_interctc else None
     if args.phoneme_interctc and not phoneme_vocab:
         raise SystemExit("--phoneme-interctc requires 'phonemes' entries in manifest.jsonl.")
 
@@ -204,6 +224,7 @@ def train(args: argparse.Namespace) -> Path:
         phoneme_upsample=1 if args.dual_speed else (args.phoneme_upsample if phoneme_vocab else 1),
         dual_speed=args.dual_speed,
         causal_conv=args.causal_conv,
+        mel_pad_mode=args.mel_pad_mode,
         transducer=args.transducer,
         transducer_pred_dim=args.transducer_pred_dim,
         transducer_joiner_dim=args.transducer_joiner_dim,
@@ -220,7 +241,7 @@ def train(args: argparse.Namespace) -> Path:
     if ema_model is not None:
         for p in ema_model.parameters():
             p.requires_grad_(False)
-    mel_fn = LogMelSpectrogram().to(device)
+    mel_fn = LogMelSpectrogram(pad_mode=cfg.mel_pad_mode).to(device)
     mel_fn.set_stats(mel_mean, mel_std)
     spec_aug = SpecAugment().to(device)
 
@@ -251,8 +272,9 @@ def train(args: argparse.Namespace) -> Path:
     warmup_steps = min(args.warmup_steps, max(1, total_steps // 10))
 
     chunk_choices = [int(x) for x in args.chunk_sizes.split(",") if x.strip()]
+    rc_choices = [int(x) for x in args.right_context_choices.split(",") if x.strip()] or [0]
     lc_parts = [int(x) for x in args.left_chunks_range.split(",") if x.strip()]
-    lc_lo, lc_hi = (lc_parts[0], lc_parts[-1]) if lc_parts else (2, 8)
+    lc_lo, lc_hi = (lc_parts[0], lc_parts[-1]) if lc_parts else (2, 6)
     chunk_rng = random.Random(args.seed + 1337)
 
     tr_note = (
@@ -262,8 +284,12 @@ def train(args: argparse.Namespace) -> Path:
         else ""
     )
     stream_note = (
-        f" causal_conv={cfg.causal_conv} dynamic_chunk={args.dynamic_chunk}"
-        + (f"(C={chunk_choices},L={lc_lo}..{lc_hi},full={args.full_context_prob})" if args.dynamic_chunk else "")
+        f" causal_conv={cfg.causal_conv} mel_pad={cfg.mel_pad_mode} dynamic_chunk={args.dynamic_chunk}"
+        + (
+            f"(C={chunk_choices},R={rc_choices},L={lc_lo}..{lc_hi},full={args.full_context_prob})"
+            if args.dynamic_chunk
+            else ""
+        )
     )
     print(
         f"Aria-STT | device={device} bf16={use_bf16} | params={count_parameters(model):,} | "
@@ -304,10 +330,12 @@ def train(args: argparse.Namespace) -> Path:
 
             chunk_sz: int | None = None
             left_ch: int | None = None
+            right_ctx = 0
             if args.dynamic_chunk and chunk_rng.random() >= args.full_context_prob:
                 chunk_sz = chunk_rng.choice(chunk_choices)
-                # 15% of streaming batches allow unbounded left context, 85% sample bounded O(1) left chunks
-                left_ch = None if chunk_rng.random() < 0.15 else chunk_rng.randint(lc_lo, lc_hi)
+                right_ctx = chunk_rng.choice(rc_choices)
+                # 10% of streaming batches allow unbounded left context, 90% sample bounded O(1) left chunks
+                left_ch = None if chunk_rng.random() < 0.10 else chunk_rng.randint(lc_lo, lc_hi)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 if args.cr_ctc_weight > 0.0:
@@ -324,6 +352,7 @@ def train(args: argparse.Namespace) -> Path:
                         ctc_weight=args.ctc_weight,
                         chunk_size=chunk_sz,
                         left_chunks=left_ch,
+                        right_context=right_ctx,
                     )
                 else:
                     loss, m = model.compute_loss(
@@ -337,6 +366,7 @@ def train(args: argparse.Namespace) -> Path:
                         ctc_weight=args.ctc_weight,
                         chunk_size=chunk_sz,
                         left_chunks=left_ch,
+                        right_context=right_ctx,
                     )
                 scaled_loss = loss / args.grad_accum
 
@@ -377,6 +407,7 @@ def train(args: argparse.Namespace) -> Path:
                 use_bf16=use_bf16,
                 chunk_size=args.eval_chunk_size,
                 left_chunks=args.eval_left_chunks,
+                right_context=args.eval_right_context,
             )
             if args.dynamic_chunk
             else None
@@ -471,14 +502,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--phoneme-upsample", type=int, default=1, help="Temporal upsample for layer-4 phoneme head (e.g. 2 -> 40ms).")
     p.add_argument("--dual-speed", action="store_true", help="40ms layers 1..phoneme_layer -> 2x downsample -> 80ms deeper layers.")
     p.add_argument("--causal-conv", action="store_true", help="Causal ConvModule (left_pad=k-1) for O(1) streaming.")
+    p.add_argument("--mel-pad-mode", choices=("reflect", "constant"), default="reflect", help="STFT pad mode ('constant' matches StreamingLogMel bit-for-bit).")
     p.add_argument("--warm-start", type=Path, default=None, help="Optional .safetensors checkpoint to warm-start from.")
     p.add_argument("--warm-start-conv", choices=("causal_shift", "raw", "reset"), default="causal_shift")
     p.add_argument("--dynamic-chunk", action="store_true", help="Enable Dynamic Chunk Attention with bounded left context.")
-    p.add_argument("--chunk-sizes", type=str, default="4,8,16", help="Comma list of 80ms chunk sizes sampled during training.")
-    p.add_argument("--left-chunks-range", type=str, default="2,8", help="Min,max past chunks visible in streaming batches.")
-    p.add_argument("--full-context-prob", type=float, default=0.4, help="Fraction of batches trained with full bidirectional context.")
-    p.add_argument("--eval-chunk-size", type=int, default=8, help="80ms chunk size for streaming validation WER (default 8=640ms).")
-    p.add_argument("--eval-left-chunks", type=int, default=4, help="Past chunks visible during streaming validation (default 4=2.56s).")
+    p.add_argument("--chunk-sizes", type=str, default="6,8,12", help="Comma list of 80ms chunk sizes sampled during training.")
+    p.add_argument("--right-context-choices", type=str, default="0", help="Comma list of Emformer 80ms right-context sizes (e.g. '2,2,2,0').")
+    p.add_argument("--left-chunks-range", type=str, default="2,6", help="Min,max past chunks visible in streaming batches.")
+    p.add_argument("--full-context-prob", type=float, default=0.25, help="Fraction of batches trained with full bidirectional context.")
+    p.add_argument("--eval-chunk-size", type=int, default=6, help="80ms chunk size for streaming validation WER (default 6=480ms).")
+    p.add_argument("--eval-left-chunks", type=int, default=4, help="Past chunks visible during streaming validation (default 4).")
+    p.add_argument("--eval-right-context", type=int, default=0, help="80ms Emformer right-context frames for streaming validation (e.g. 2=160ms).")
     p.add_argument("--transducer", action="store_true", help="Enable Hybrid Stateless Transducer (RNN-T) + CTC/InterCTC.")
     p.add_argument("--transducer-pred-dim", type=int, default=192)
     p.add_argument("--transducer-joiner-dim", type=int, default=256)

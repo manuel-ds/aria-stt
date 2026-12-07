@@ -43,6 +43,7 @@ class Config:
     phoneme_upsample: int = 1  # >1: temporal upsample factor (e.g. 2 -> 40 ms) for phoneme InterCTC head
     dual_speed: bool = False  # True: 4x (40 ms) layers 1..phoneme_layer -> 2x downsample -> 8x (80 ms) deeper layers
     causal_conv: bool = False  # True: causal depthwise ConvModule (left_pad=k-1, right_pad=0) for O(1) streaming
+    mel_pad_mode: str = "reflect"  # "constant" matches StreamingLogMel bit-for-bit (used in v2); "reflect" for v0/v1
     transducer: bool = False  # True: Hybrid Stateless Transducer (RNN-T) + CTC/InterCTC
     transducer_pred_dim: int = 192
     transducer_joiner_dim: int = 256
@@ -122,14 +123,24 @@ class DepthwiseSubsampling(nn.Module):
         sub1: torch.Tensor,
         sub2: torch.Tensor,
         sub3: torch.Tensor | None = None,
+        core_mel: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Exact zero-lookahead streaming subsampling for chunks of length multiple of 2^stages."""
+        """Exact zero-lookahead streaming subsampling for chunks of length multiple of 2^stages.
+
+        When `core_mel` is given (Emformer right-context lookahead, `mel_chunk.shape[1] = core_mel + 8*R`),
+        computes subsampling over the full chunk+lookahead window but commits only the `core_mel` boundary
+        frame into `(new_sub1, new_sub2, new_sub3)`.
+        """
+        c0 = mel_chunk.shape[1] if core_mel is None else core_mel
+        c1 = c0 // 2
+        c2 = c1 // 2
+
         x0 = mel_chunk.unsqueeze(1)  # [B, 1, T_c, F]
         inp1 = torch.cat([sub1, x0], dim=2)
         x1 = F.silu(
             F.conv2d(inp1, self.conv1.weight, self.conv1.bias, stride=2, padding=(0, 1))
         )
-        new_sub1 = x0[:, :, -1:, :]
+        new_sub1 = x0[:, :, c0 - 1 : c0, :]
 
         inp2 = torch.cat([sub2, x1], dim=2)
         x2 = F.silu(
@@ -137,7 +148,7 @@ class DepthwiseSubsampling(nn.Module):
                 F.conv2d(inp2, self.dw2.weight, self.dw2.bias, stride=2, padding=(0, 1), groups=self.dw2.groups)
             )
         )
-        new_sub2 = x1[:, :, -1:, :]
+        new_sub2 = x1[:, :, c1 - 1 : c1, :]
 
         new_sub3: torch.Tensor | None = None
         x_out = x2
@@ -150,7 +161,7 @@ class DepthwiseSubsampling(nn.Module):
                     F.conv2d(inp3, self.dw3.weight, self.dw3.bias, stride=2, padding=(0, 1), groups=self.dw3.groups)
                 )
             )
-            new_sub3 = x2[:, :, -1:, :]
+            new_sub3 = x2[:, :, c2 - 1 : c2, :]
 
         bsz, ch, t_out, f_out = x_out.shape
         out = self.norm(self.proj(x_out.permute(0, 2, 1, 3).reshape(bsz, t_out, ch * f_out)))
@@ -176,16 +187,59 @@ class TemporalDownsample(nn.Module):
         out = (skip + self.pw(F.silu(y))) * out_valid.unsqueeze(-1)
         return out, out_lengths
 
+    def forward_emformer(
+        self,
+        x_core: torch.Tensor,
+        x_r: torch.Tensor,
+        lengths: torch.Tensor,
+        chunk_size_40: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Downsamples both core `[B, T_40, D]` and Emformer right-context `[B, K, 2R, D]` -> `[B, K, R, D]`."""
+        out_core, out_lengths = self.forward(x_core, lengths)
+        bsz, t_40, d_model = x_core.shape
+        _, n_chunks, r_40, _ = x_r.shape
+        valid_40 = torch.arange(t_40, device=x_core.device).unsqueeze(0) < lengths.unsqueeze(1)
+        h_core = self.norm(x_core) * valid_40.unsqueeze(-1)
+
+        end_pos = torch.arange(1, n_chunks + 1, device=x_core.device) * chunk_size_40 - 1
+        in_b = end_pos < t_40
+        left_1 = h_core[:, end_pos.clamp(max=max(t_40 - 1, 0)), :] * in_b[None, :, None]  # [B, K, D]
+
+        h_r = self.norm(x_r)  # [B, K, 2R, D]
+        h_cat = torch.cat([left_1.unsqueeze(2), h_r], dim=2)  # [B, K, 1 + 2R, D]
+        h_flat = h_cat.reshape(bsz * n_chunks, 1 + r_40, d_model).transpose(1, 2)
+        y_r = F.conv1d(h_flat, self.dw.weight, self.dw.bias, stride=2, padding=0, groups=self.dw.groups)
+        y_r = y_r.transpose(1, 2).reshape(bsz, n_chunks, r_40 // 2, d_model)
+        out_r = x_r[:, :, ::2, :] + self.pw(F.silu(y_r))
+        return out_core, out_r, out_lengths
+
     def forward_chunk(
-        self, x_chunk: torch.Tensor, down_cache: torch.Tensor
+        self,
+        x_chunk: torch.Tensor,
+        down_cache: torch.Tensor,
+        core_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact zero-lookahead streaming 2x downsample for even-length 40 ms chunks (`[B, 2C, D]`)."""
-        h_t = self.norm(x_chunk).transpose(1, 2)  # [B, D, 2C]
-        h_cat = torch.cat([down_cache, h_t], dim=2)  # [B, D, 2C + 1]
+        """Exact zero-lookahead streaming 2x downsample for even-length 40 ms chunks (`[B, 2C (+ 2R), D]`)."""
+        c_len = x_chunk.shape[1] if core_len is None else core_len
+        h_t = self.norm(x_chunk).transpose(1, 2)  # [B, D, 2C + 2R]
+        h_cat = torch.cat([down_cache, h_t], dim=2)
         y = F.conv1d(h_cat, self.dw.weight, self.dw.bias, stride=2, padding=0, groups=self.dw.groups).transpose(1, 2)
         out = x_chunk[:, ::2, :] + self.pw(F.silu(y))
-        new_cache = h_t[:, :, -1:]
+        new_cache = h_t[:, :, c_len - 1 : c_len]
         return out, new_cache
+
+
+def _rope_from_positions(
+    pos: torch.Tensor,
+    head_dim: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    half = head_dim // 2
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=pos.device, dtype=torch.float32) / half))
+    angles = torch.outer(pos.to(torch.float32), inv_freq)  # [T, half]
+    cos = angles.cos().to(dtype)[None, None, :, :]
+    sin = angles.sin().to(dtype)[None, None, :, :]
+    return cos, sin
 
 
 def _rope_cos_sin(
@@ -196,17 +250,29 @@ def _rope_cos_sin(
     offset: int | torch.Tensor = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-real RoPE tables (ONNX-safe, no complex tensors) with optional streaming position offset."""
-    half = head_dim // 2
-    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
     pos = torch.arange(seq_len, device=device, dtype=torch.float32)
     if isinstance(offset, torch.Tensor):
         pos = pos + offset.to(device=device, dtype=torch.float32).reshape(())
     elif offset != 0:
         pos = pos + float(offset)
-    angles = torch.outer(pos, inv_freq)  # [T, half]
-    cos = angles.cos().to(dtype)[None, None, :, :]  # [1, 1, T, half]
-    sin = angles.sin().to(dtype)[None, None, :, :]
-    return cos, sin
+    return _rope_from_positions(pos, head_dim, dtype)
+
+
+def _emformer_rope_cos_sin(
+    t_len: int,
+    chunk_size: int,
+    right_context: int,
+    head_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact physical RoPE positions for concatenated `[core (0..T-1), right_context ((c+1)*C + j)]`."""
+    n_chunks = (t_len + chunk_size - 1) // chunk_size
+    core_pos = torch.arange(t_len, device=device, dtype=torch.float32)
+    starts = (torch.arange(1, n_chunks + 1, device=device, dtype=torch.float32) * float(chunk_size)).unsqueeze(1)
+    offs = torch.arange(right_context, device=device, dtype=torch.float32).unsqueeze(0)
+    right_pos = (starts + offs).reshape(-1)
+    return _rope_from_positions(torch.cat([core_pos, right_pos], dim=0), head_dim, dtype)
 
 
 def _chunk_attention_mask(
@@ -221,6 +287,55 @@ def _chunk_attention_mask(
     if left_chunks is not None:
         allowed = allowed & (chunk_ids.unsqueeze(0) >= chunk_ids.unsqueeze(1) - left_chunks)
     return allowed
+
+
+def _emformer_attention_mask(
+    t_len: int,
+    chunk_size: int,
+    left_chunks: int | None,
+    right_context: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Exact Emformer `[T + K*R, T + K*R]` mask with ZERO multi-hop future leakage across layers.
+
+    Queries in chunk `c` (both core and right-context) attend to core keys in `[c - left_chunks .. c]`
+    and ONLY to chunk `c`'s own cloned right-context keys (never to chunk `c+1`'s core or other chunks' right keys).
+    """
+    n_chunks = (t_len + chunk_size - 1) // chunk_size
+    core_cid = torch.div(torch.arange(t_len, device=device), chunk_size, rounding_mode="floor")
+    r_cid = torch.arange(n_chunks, device=device).repeat_interleave(right_context)
+    cid = torch.cat([core_cid, r_cid], dim=0)  # [T_all]
+    is_key_right = torch.cat(
+        [
+            torch.zeros(t_len, dtype=torch.bool, device=device),
+            torch.ones(n_chunks * right_context, dtype=torch.bool, device=device),
+        ],
+        dim=0,
+    )
+    core_allowed = cid.unsqueeze(0) <= cid.unsqueeze(1)
+    if left_chunks is not None:
+        core_allowed = core_allowed & (cid.unsqueeze(0) >= cid.unsqueeze(1) - left_chunks)
+    same_chunk = cid.unsqueeze(0) == cid.unsqueeze(1)
+    return torch.where(is_key_right.unsqueeze(0), same_chunk, core_allowed)
+
+
+def _clone_right_context(
+    x: torch.Tensor,
+    valid_mask: torch.Tensor,
+    chunk_size: int,
+    right_context: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extracts `[B, K, R, D]` lookahead frames and `[B, K, R]` validity mask for `K = ceil(T / C)` chunks."""
+    t_len = x.shape[1]
+    n_chunks = (t_len + chunk_size - 1) // chunk_size
+    starts = (torch.arange(1, n_chunks + 1, device=x.device) * chunk_size).unsqueeze(1)
+    offs = torch.arange(right_context, device=x.device).unsqueeze(0)
+    idx = starts + offs  # [K, R]
+    in_bounds = idx < t_len
+    idx_clamped = idx.clamp(max=max(t_len - 1, 0))
+    x_r = x[:, idx_clamped, :] * in_bounds[None, :, :, None]
+    r_valid = valid_mask[:, idx_clamped] & in_bounds[None, :, :]
+    return x_r, r_valid
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -276,14 +391,25 @@ class MultiHeadAttention(nn.Module):
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # [B, H, T, T]
-        disallow = ~valid_mask[:, None, None, :]
+        allowed = valid_mask[:, None, None, :].expand(bsz, 1, t_len, t_len)
         if attn_mask is not None:
-            disallow = disallow | (~attn_mask[None, None, :, :])
-        scores = scores.masked_fill(disallow, -1e9)
-        attn = self.attn_drop(F.softmax(scores, dim=-1))
-        ctx = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, t_len, d_model)
-        return self.out_drop(self.out(ctx))
+            allowed = allowed & attn_mask[None, None, :, :]
+        # Guard padded query rows (which can have all keys masked when left_chunks is bounded) against NaN softmax
+        t_idx = torch.arange(t_len, device=x.device)
+        eye = (t_idx.unsqueeze(1) == t_idx.unsqueeze(0))[None, None, :, :]
+        allowed = allowed | ((~valid_mask[:, None, :, None]) & eye)
+
+        if torch.onnx.is_in_onnx_export():
+            scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+            scores = scores.masked_fill(~allowed, -1e9)
+            attn = self.attn_drop(F.softmax(scores, dim=-1))
+            ctx = torch.matmul(attn, v)
+        else:
+            ctx = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=allowed, dropout_p=self.attn_drop.p if self.training else 0.0
+            )
+        ctx = ctx.transpose(1, 2).reshape(bsz, t_len, d_model)
+        return self.out_drop(self.out(ctx)) * valid_mask.unsqueeze(-1)
 
     def forward_chunk(
         self,
@@ -293,9 +419,15 @@ class MultiHeadAttention(nn.Module):
         cache_len: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        core_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """O(1) streaming attention with fixed-size right-aligned KV cache (`[B, H, M, head_dim]`)."""
+        """O(1) streaming attention with fixed-size right-aligned KV cache (`[B, H, M, head_dim]`).
+
+        When `core_len` is set (Emformer lookahead `x.shape[1] = core_len + R`), attends across
+        `[k_cache, k_core, k_r]` but commits ONLY `k_core, v_core` into `(new_k, new_v)`.
+        """
         bsz, t_len, d_model = x.shape
+        c_len = t_len if core_len is None else core_len
         m_cap = k_cache.shape[2]
         q, k, v = self.qkv(self.norm(x)).chunk(3, dim=-1)
         q = q.view(bsz, t_len, self.n_heads, self.head_dim).transpose(1, 2)
@@ -317,8 +449,11 @@ class MultiHeadAttention(nn.Module):
         attn = self.attn_drop(F.softmax(scores, dim=-1))
         ctx = torch.matmul(attn, v_all).transpose(1, 2).reshape(bsz, t_len, d_model)
 
-        new_k = k_all[:, :, -m_cap:, :] if m_cap > 0 else k_cache
-        new_v = v_all[:, :, -m_cap:, :] if m_cap > 0 else v_cache
+        if m_cap > 0:
+            new_k = torch.cat([k_cache, k[:, :, :c_len, :]], dim=2)[:, :, -m_cap:, :]
+            new_v = torch.cat([v_cache, v[:, :, :c_len, :]], dim=2)[:, :, -m_cap:, :]
+        else:
+            new_k, new_v = k_cache, v_cache
         return self.out_drop(self.out(ctx)), new_k, new_v
 
 
@@ -356,17 +491,63 @@ class ConvModule(nn.Module):
         h = F.silu(self.conv_norm(h))
         return self.drop(self.pw2(h))
 
+    def forward_emformer(
+        self,
+        x_core: torch.Tensor,
+        x_r: torch.Tensor,
+        valid_core: torch.Tensor,
+        valid_r: torch.Tensor,
+        chunk_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vectorized causal ConvModule on both core `[B, T, D]` and Emformer right-context `[B, K, R, D]`."""
+        if not self.causal:
+            raise RuntimeError("Emformer right-context requires Config(causal_conv=True).")
+        bsz, t_len, d_model = x_core.shape
+        _, n_chunks, r_len, _ = x_r.shape
+        k_pad = self.kernel_size - 1
+
+        h_core = F.glu(self.pw1(self.norm(x_core)), dim=-1) * valid_core.unsqueeze(-1)
+        h_r = F.glu(self.pw1(self.norm(x_r)), dim=-1) * valid_r.unsqueeze(-1)
+
+        # Core causal conv
+        h_core_pad = F.pad(h_core.transpose(1, 2), (k_pad, 0))
+        y_core = self.dw(h_core_pad).transpose(1, 2)
+        out_core = self.drop(self.pw2(F.silu(self.conv_norm(y_core))))
+
+        # Right-context causal conv: chunk c's R frames read the k_pad core frames ending at (c+1)*C - 1
+        pad_right = max(0, n_chunks * chunk_size - t_len)
+        h_full_pad = F.pad(h_core_pad, (0, pad_right)) if pad_right > 0 else h_core_pad
+        win_starts = (torch.arange(1, n_chunks + 1, device=x_core.device) * chunk_size).unsqueeze(1)
+        win_idx = win_starts + torch.arange(k_pad, device=x_core.device).unsqueeze(0)  # [K, k_pad]
+        left_ctx = h_full_pad[:, :, win_idx].permute(0, 2, 1, 3)  # [B, K, D, k_pad]
+        h_r_cat = torch.cat([left_ctx, h_r.permute(0, 1, 3, 2)], dim=3)  # [B, K, D, k_pad + R]
+        y_r = F.conv1d(
+            h_r_cat.reshape(bsz * n_chunks, d_model, k_pad + r_len),
+            self.dw.weight,
+            self.dw.bias,
+            groups=self.dw.groups,
+        )
+        y_r = y_r.transpose(1, 2).reshape(bsz, n_chunks, r_len, d_model)
+        out_r = self.drop(self.pw2(F.silu(self.conv_norm(y_r))))
+        return out_core, out_r
+
     def forward_chunk(
-        self, x: torch.Tensor, conv_cache: torch.Tensor
+        self,
+        x: torch.Tensor,
+        conv_cache: torch.Tensor,
+        core_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact causal streaming ConvModule using a `[B, D, kernel_size - 1]` left cache."""
         if not self.causal:
             raise RuntimeError("forward_chunk requires Config(causal_conv=True).")
+        c_len = x.shape[1] if core_len is None else core_len
+        k_pad = self.kernel_size - 1
         h_t = F.glu(self.pw1(self.norm(x)), dim=-1).transpose(1, 2)
         h_cat = torch.cat([conv_cache, h_t], dim=2)
         y = F.conv1d(h_cat, self.dw.weight, self.dw.bias, groups=self.dw.groups).transpose(1, 2)
         y = F.silu(self.conv_norm(y))
-        new_cache = h_cat[:, :, -(self.kernel_size - 1) :]
+        # Commit ONLY up to the end of `core_len` (discarding any lookahead frames from cache)
+        new_cache = h_cat[:, :, c_len : c_len + k_pad]
         return self.drop(self.pw2(y)), new_cache
 
 
@@ -398,6 +579,37 @@ class ConformerBlock(nn.Module):
         x = x + 0.5 * self.ff2(x)
         return x
 
+    def forward_emformer(
+        self,
+        x_core: torch.Tensor,
+        x_r: torch.Tensor,
+        valid_core: torch.Tensor,
+        valid_r: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attn_mask: torch.Tensor,
+        chunk_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact Emformer forward on `(x_core [B, T, D], x_r [B, K, R, D])` with zero multi-hop leakage."""
+        bsz, t_core, d_model = x_core.shape
+        _, n_chunks, r_len, _ = x_r.shape
+        x_core = x_core + 0.5 * self.ff1(x_core)
+        x_r = x_r + 0.5 * self.ff1(x_r)
+
+        x_all = torch.cat([x_core, x_r.reshape(bsz, n_chunks * r_len, d_model)], dim=1)
+        valid_all = torch.cat([valid_core, valid_r.reshape(bsz, n_chunks * r_len)], dim=1)
+        attn_all = self.attn(x_all, valid_all, cos, sin, attn_mask=attn_mask)
+        x_core = x_core + attn_all[:, :t_core, :]
+        x_r = x_r + attn_all[:, t_core:, :].reshape(bsz, n_chunks, r_len, d_model)
+
+        conv_core, conv_r = self.conv.forward_emformer(x_core, x_r, valid_core, valid_r, chunk_size)
+        x_core = x_core + conv_core
+        x_r = x_r + conv_r
+
+        x_core = x_core + 0.5 * self.ff2(x_core)
+        x_r = x_r + 0.5 * self.ff2(x_r)
+        return x_core, x_r
+
     def forward_chunk(
         self,
         x: torch.Tensor,
@@ -407,11 +619,14 @@ class ConformerBlock(nn.Module):
         cache_len: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        core_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x = x + 0.5 * self.ff1(x)
-        attn_out, new_k, new_v = self.attn.forward_chunk(x, k_cache, v_cache, cache_len, cos, sin)
+        attn_out, new_k, new_v = self.attn.forward_chunk(
+            x, k_cache, v_cache, cache_len, cos, sin, core_len=core_len
+        )
         x = x + attn_out
-        conv_out, new_conv = self.conv.forward_chunk(x, conv_cache)
+        conv_out, new_conv = self.conv.forward_chunk(x, conv_cache, core_len=core_len)
         x = x + conv_out
         x = x + 0.5 * self.ff2(x)
         return x, new_k, new_v, new_conv
@@ -478,30 +693,55 @@ class AriaSTT(nn.Module):
         mel_lengths: torch.Tensor | None = None,
         chunk_size: int | None = None,
         left_chunks: int | None = None,
+        right_context: int = 0,
     ) -> dict[str, object]:
         """mel: [B, T_mel, n_mels] -> dict with `logits` [B, T_out, V+1], `lengths`, `inter_logits`, `inter_lengths`, `hidden`.
 
-        When `chunk_size` (in 80 ms frames, e.g. 8 = 640 ms) is set, applies causal Dynamic Chunk Attention
+        When `chunk_size` (in 80 ms frames, e.g. 6 = 480 ms) is set, applies causal Dynamic Chunk Attention
         bounded to `left_chunks` past chunks (synchronized at `2 * chunk_size` for 40 ms Dual-Speed layers).
+        When `right_context > 0` (Emformer right-context cloning, e.g. `R=2` = 160 ms), clones per-chunk
+        lookahead frames into an isolated stream so every frame gets exact `R`-frame lookahead with ZERO
+        multi-hop future leakage across layers.
         """
         if mel_lengths is None:
             mel_lengths = torch.full((mel.shape[0],), mel.shape[1], device=mel.device, dtype=torch.long)
+        if right_context < 0:
+            raise ValueError(f"right_context must be >= 0, got {right_context}")
+        use_emformer = chunk_size is not None and right_context > 0
+        if use_emformer and not self.c.causal_conv:
+            raise ValueError("Emformer right_context > 0 requires Config(causal_conv=True).")
 
         x, cur_lengths = self.subsampling(mel, mel_lengths)
         _bsz, t_cur, _ = x.shape
+        head_dim = self.c.d_model // self.c.n_heads
         valid_mask = torch.arange(t_cur, device=x.device).unsqueeze(0) < cur_lengths.unsqueeze(1)
-        cos, sin = _rope_cos_sin(t_cur, self.c.d_model // self.c.n_heads, x.device, x.dtype)
         stage_chunk = (2 * chunk_size if self.c.dual_speed else chunk_size) if chunk_size is not None else None
-        attn_mask = (
-            _chunk_attention_mask(t_cur, stage_chunk, left_chunks, x.device)
-            if stage_chunk is not None
-            else None
-        )
+        stage_right = (2 * right_context if self.c.dual_speed else right_context) if use_emformer else 0
+
+        x_r: torch.Tensor | None = None
+        r_valid: torch.Tensor | None = None
+        if use_emformer and stage_chunk is not None:
+            x_r, r_valid = _clone_right_context(x, valid_mask, stage_chunk, stage_right)
+            cos, sin = _emformer_rope_cos_sin(t_cur, stage_chunk, stage_right, head_dim, x.device, x.dtype)
+            attn_mask: torch.Tensor | None = _emformer_attention_mask(
+                t_cur, stage_chunk, left_chunks, stage_right, x.device
+            )
+        else:
+            cos, sin = _rope_cos_sin(t_cur, head_dim, x.device, x.dtype)
+            attn_mask = (
+                _chunk_attention_mask(t_cur, stage_chunk, left_chunks, x.device)
+                if stage_chunk is not None
+                else None
+            )
 
         inter_logits: list[tuple[int, torch.Tensor, bool]] = []
         inter_lengths: list[torch.Tensor] = []
         for idx, block in enumerate(self.blocks, start=1):
-            x = block(x, valid_mask, cos, sin, attn_mask=attn_mask)
+            if x_r is not None and r_valid is not None and attn_mask is not None and stage_chunk is not None:
+                x, x_r = block.forward_emformer(x, x_r, valid_mask, r_valid, cos, sin, attn_mask, stage_chunk)
+            else:
+                x = block(x, valid_mask, cos, sin, attn_mask=attn_mask)
+
             if idx in self.inter_layers:
                 h_norm = self.final_norm(x)
                 if idx == self.phoneme_layer and self.phoneme_head is not None and self.phoneme_back is not None:
@@ -510,22 +750,45 @@ class AriaSTT(nn.Module):
                     inter_logits.append((idx, p_logits, True))
                     inter_lengths.append(cur_lengths * k)
                     x = x + self.phoneme_back(F.softmax(p_logits, dim=-1).reshape(_bsz, t_cur, -1))
+                    if x_r is not None:
+                        hr_norm = self.final_norm(x_r)
+                        pr_logits = self.phoneme_head(hr_norm).reshape(
+                            _bsz, x_r.shape[1], x_r.shape[2] * k, self.c.phoneme_vocab_size + 1
+                        )
+                        x_r = x_r + self.phoneme_back(
+                            F.softmax(pr_logits, dim=-1).reshape(_bsz, x_r.shape[1], x_r.shape[2], -1)
+                        )
                 elif self.inter_back is not None:
                     i_logits = self.ctc_head(h_norm)
                     inter_logits.append((idx, i_logits, False))
                     inter_lengths.append(cur_lengths)
                     x = x + self.inter_back(F.softmax(i_logits, dim=-1))
+                    if x_r is not None:
+                        ir_logits = self.ctc_head(self.final_norm(x_r))
+                        x_r = x_r + self.inter_back(F.softmax(ir_logits, dim=-1))
 
             if idx == self.downsample_layer and self.mid_downsample is not None:
-                x, cur_lengths = self.mid_downsample(x, cur_lengths)
+                if x_r is not None and r_valid is not None and stage_chunk is not None:
+                    x, x_r, cur_lengths = self.mid_downsample.forward_emformer(x, x_r, cur_lengths, stage_chunk)
+                    r_valid = r_valid[:, :, ::2]
+                else:
+                    x, cur_lengths = self.mid_downsample(x, cur_lengths)
                 t_cur = x.shape[1]
                 valid_mask = torch.arange(t_cur, device=x.device).unsqueeze(0) < cur_lengths.unsqueeze(1)
-                cos, sin = _rope_cos_sin(t_cur, self.c.d_model // self.c.n_heads, x.device, x.dtype)
-                attn_mask = (
-                    _chunk_attention_mask(t_cur, chunk_size, left_chunks, x.device)
-                    if chunk_size is not None
-                    else None
-                )
+                stage_chunk = chunk_size
+                stage_right = right_context if use_emformer else 0
+                if x_r is not None and stage_chunk is not None:
+                    cos, sin = _emformer_rope_cos_sin(t_cur, stage_chunk, stage_right, head_dim, x.device, x.dtype)
+                    attn_mask = _emformer_attention_mask(
+                        t_cur, stage_chunk, left_chunks, stage_right, x.device
+                    )
+                else:
+                    cos, sin = _rope_cos_sin(t_cur, head_dim, x.device, x.dtype)
+                    attn_mask = (
+                        _chunk_attention_mask(t_cur, chunk_size, left_chunks, x.device)
+                        if chunk_size is not None
+                        else None
+                    )
 
         x = self.final_norm(x)
         logits = self.ctc_head(x)
@@ -586,23 +849,34 @@ class AriaSTT(nn.Module):
         return cache
 
     def forward_chunk(
-        self, mel_chunk: torch.Tensor, cache: dict[str, torch.Tensor]
+        self,
+        mel_chunk: torch.Tensor,
+        cache: dict[str, torch.Tensor],
+        right_context: int = 0,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Incremental O(1) streaming forward pass on one Mel chunk `[B, 8*chunk_size, n_mels]`.
+        """Incremental O(1) streaming forward pass on one Mel chunk `[B, 8*(C + R), n_mels]`.
 
         Produces bit-for-bit identical logits (within fp32 tolerance < 1e-4) to full-utterance
-        `forward(mel, chunk_size=C, left_chunks=M)` for any chunk-aligned sequence.
+        `forward(mel, chunk_size=C, left_chunks=M, right_context=R)` for any chunk-aligned sequence.
+        When `right_context > 0`, reads `C + R` frames but emits logits and commits cache ONLY for
+        the first `C` core frames (zero multi-hop leakage, constant O(1) cache size).
         """
         if not self.c.causal_conv:
             raise RuntimeError("forward_chunk requires Config(causal_conv=True).")
         bsz = mel_chunk.shape[0]
+        total_slow = mel_chunk.shape[1] // 8
+        core_slow = total_slow - right_context
+        if core_slow <= 0:
+            raise ValueError(f"mel_chunk length {mel_chunk.shape[1]} too short for right_context={right_context}")
+        core_mel = 8 * core_slow
         head_dim = self.c.d_model // self.c.n_heads
         offset = cache["offset"]  # [1] 80 ms frames processed so far
 
         x, new_sub1, new_sub2, new_sub3 = self.subsampling.forward_chunk(
-            mel_chunk, cache["sub1"], cache["sub2"], cache.get("sub3")
+            mel_chunk, cache["sub1"], cache["sub2"], cache.get("sub3"), core_mel=core_mel
         )
         t_cur = x.shape[1]
+        cur_core = 2 * core_slow if self.c.dual_speed else core_slow
         cur_offset = offset * 2 if self.c.dual_speed else offset
         cos, sin = _rope_cos_sin(t_cur, head_dim, x.device, x.dtype, offset=cur_offset)
 
@@ -622,14 +896,14 @@ class AriaSTT(nn.Module):
             if in_fast_stage:
                 k_c = cache["k_fast"][fast_idx]
                 v_c = cache["v_fast"][fast_idx]
-                x, nk, nv, nc = block.forward_chunk(x, k_c, v_c, conv_c, cur_offset, cos, sin)
+                x, nk, nv, nc = block.forward_chunk(x, k_c, v_c, conv_c, cur_offset, cos, sin, core_len=cur_core)
                 new_k_fast.append(nk)
                 new_v_fast.append(nv)
                 fast_idx += 1
             else:
                 k_c = cache["k_slow"][slow_idx]
                 v_c = cache["v_slow"][slow_idx]
-                x, nk, nv, nc = block.forward_chunk(x, k_c, v_c, conv_c, cur_offset, cos, sin)
+                x, nk, nv, nc = block.forward_chunk(x, k_c, v_c, conv_c, cur_offset, cos, sin, core_len=cur_core)
                 new_k_slow.append(nk)
                 new_v_slow.append(nv)
                 slow_idx += 1
@@ -646,20 +920,21 @@ class AriaSTT(nn.Module):
                     x = x + self.inter_back(F.softmax(i_logits, dim=-1))
 
             if idx == self.downsample_layer and self.mid_downsample is not None:
-                x, new_down = self.mid_downsample.forward_chunk(x, cache["down"])
+                x, new_down = self.mid_downsample.forward_chunk(x, cache["down"], core_len=cur_core)
                 t_cur = x.shape[1]
+                cur_core = core_slow
                 cur_offset = offset
                 in_fast_stage = False
                 cos, sin = _rope_cos_sin(t_cur, head_dim, x.device, x.dtype, offset=cur_offset)
 
-        x = self.final_norm(x)
-        logits = self.ctc_head(x)
+        x_core = self.final_norm(x[:, :core_slow, :])
+        logits = self.ctc_head(x_core)
 
         new_cache: dict[str, torch.Tensor] = {
             "sub1": new_sub1,
             "sub2": new_sub2,
             "conv": torch.stack(new_convs, dim=0),
-            "offset": offset + x.shape[1],
+            "offset": offset + core_slow,
         }
         if self.c.dual_speed:
             assert new_down is not None
@@ -755,9 +1030,12 @@ class AriaSTT(nn.Module):
         ctc_weight: float = 0.3,
         chunk_size: int | None = None,
         left_chunks: int | None = None,
+        right_context: int = 0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Computes main CTC loss (+ InterCTC), or Hybrid Stateless Transducer + CTC/InterCTC when enabled."""
-        out = self.forward(mel, mel_lengths, chunk_size=chunk_size, left_chunks=left_chunks)
+        out = self.forward(
+            mel, mel_lengths, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context
+        )
         ctc_total, main_loss, aux_mean = self._loss_from_out(
             out, targets, target_lengths, phoneme_targets, phoneme_lengths, inter_weight
         )
@@ -795,6 +1073,7 @@ class AriaSTT(nn.Module):
         ctc_weight: float = 0.3,
         chunk_size: int | None = None,
         left_chunks: int | None = None,
+        right_context: int = 0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Consistency-Regularized CTC (Yao et al., ICLR 2025) over two SpecAugment views.
 
@@ -810,7 +1089,9 @@ class AriaSTT(nn.Module):
         ph_tgts_cat = torch.cat([phoneme_targets, phoneme_targets], dim=0) if phoneme_targets is not None else None
         ph_lens_cat = torch.cat([phoneme_lengths, phoneme_lengths], dim=0) if phoneme_lengths is not None else None
 
-        out = self.forward(mel_cat, mel_lens_cat, chunk_size=chunk_size, left_chunks=left_chunks)
+        out = self.forward(
+            mel_cat, mel_lens_cat, chunk_size=chunk_size, left_chunks=left_chunks, right_context=right_context
+        )
         ctc_total, main_loss, aux_mean = self._loss_from_out(
             out, targets_cat, target_lens_cat, ph_tgts_cat, ph_lens_cat, inter_weight
         )
