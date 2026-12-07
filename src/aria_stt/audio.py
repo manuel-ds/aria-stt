@@ -98,6 +98,8 @@ class LogMelSpectrogram(nn.Module):
         f_max: float = F_MAX,
         mean: float = -6.0,
         std: float = 2.5,
+        center: bool = True,
+        pad_mode: str = "reflect",
     ):
         super().__init__()
         self.sr = sr
@@ -105,6 +107,8 @@ class LogMelSpectrogram(nn.Module):
         self.win_length = win_length
         self.hop_length = hop_length
         self.n_mels = n_mels
+        self.center = center
+        self.pad_mode = pad_mode
         self.register_buffer("window", torch.hann_window(win_length), persistent=False)
         self.register_buffer("mel_fb", mel_filterbank(sr, n_fft, n_mels, f_min, f_max), persistent=False)
         self.register_buffer("mel_mean", torch.full((n_mels,), mean, dtype=torch.float32))
@@ -115,8 +119,10 @@ class LogMelSpectrogram(nn.Module):
         self.mel_std.copy_(std.clamp_min(1e-3).to(self.mel_std.device, dtype=torch.float32))
 
     def frame_lengths(self, wav_lengths: torch.Tensor) -> torch.Tensor:
-        """Exact number of Mel frames produced by center=True STFT for each waveform length."""
-        return torch.div(wav_lengths, self.hop_length, rounding_mode="floor") + 1
+        """Exact number of Mel frames produced for each waveform length."""
+        if self.center:
+            return torch.div(wav_lengths, self.hop_length, rounding_mode="floor") + 1
+        return torch.div((wav_lengths - self.n_fft).clamp_min(0), self.hop_length, rounding_mode="floor") + 1
 
     def forward(
         self, wav: torch.Tensor, wav_lengths: torch.Tensor | None = None
@@ -133,8 +139,8 @@ class LogMelSpectrogram(nn.Module):
             hop_length=self.hop_length,
             win_length=self.win_length,
             window=self.window,
-            center=True,
-            pad_mode="reflect",
+            center=self.center,
+            pad_mode=self.pad_mode,
             return_complex=True,
         )
         power = spec.real.square() + spec.imag.square()  # [B, F, T]
@@ -148,6 +154,60 @@ class LogMelSpectrogram(nn.Module):
         valid = t_idx < mel_lengths.unsqueeze(1)
         norm = norm * valid.unsqueeze(-1)
         return norm, mel_lengths
+
+
+class StreamingLogMel:
+    """Overlap-buffered streaming log-Mel extractor matching offline `center=True, pad_mode='constant'` STFT.
+
+    Feeds arbitrary PCM chunks (`push`) without boundary reflection artifacts and emits exact 10 ms Mel frames
+    as soon as their 512-sample STFT window is complete (only 256 samples = 16 ms lookahead).
+    """
+
+    def __init__(self, mel_fn: LogMelSpectrogram) -> None:
+        self.mel_fn = mel_fn
+        self.n_fft = mel_fn.n_fft
+        self.hop_length = mel_fn.hop_length
+        self.half_fft = mel_fn.n_fft // 2
+        self._buf = np.zeros(self.half_fft, dtype=np.float32)
+
+    def reset(self) -> None:
+        self._buf = np.zeros(self.half_fft, dtype=np.float32)
+
+    @torch.inference_mode()
+    def _compute_frames(self, pcm: np.ndarray) -> torch.Tensor:
+        t = torch.from_numpy(pcm).unsqueeze(0).to(self.mel_fn.window.device)
+        spec = torch.stft(
+            t,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.mel_fn.win_length,
+            window=self.mel_fn.window,
+            center=False,
+            return_complex=True,
+        )
+        power = spec.real.square() + spec.imag.square()
+        mel = torch.matmul(power.transpose(1, 2), self.mel_fn.mel_fb)
+        log_mel = torch.log(mel.clamp_min(1e-5))
+        return (log_mel - self.mel_fn.mel_mean) / self.mel_fn.mel_std  # [1, T, n_mels]
+
+    def push(self, pcm_chunk: np.ndarray) -> torch.Tensor:
+        """Appends a mono float32 PCM chunk and returns `[1, T_new, n_mels]` completed Mel frames."""
+        chunk = np.asarray(pcm_chunk, dtype=np.float32).reshape(-1)
+        if chunk.size > 0:
+            self._buf = np.concatenate([self._buf, chunk])
+        if self._buf.size < self.n_fft:
+            return torch.empty(1, 0, self.mel_fn.n_mels, device=self.mel_fn.window.device, dtype=torch.float32)
+        n_frames = (self._buf.size - self.n_fft) // self.hop_length + 1
+        end = (n_frames - 1) * self.hop_length + self.n_fft
+        frames = self._compute_frames(self._buf[:end])
+        self._buf = self._buf[n_frames * self.hop_length :]
+        return frames
+
+    def flush(self) -> torch.Tensor:
+        """Pads `n_fft // 2` trailing zeros and emits the final frames (matches offline `center=True, pad_mode='constant'`)."""
+        frames = self.push(np.zeros(self.half_fft, dtype=np.float32))
+        self.reset()
+        return frames
 
 
 class SpecAugment(nn.Module):

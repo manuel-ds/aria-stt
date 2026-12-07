@@ -37,6 +37,8 @@ def evaluate_checkpoint(
     decode_mode: str = "auto",
     transducer_beam: int = 1,
     blank_penalty: float = 0.0,
+    chunk_size: int | None = None,
+    left_chunks: int | None = None,
 ) -> dict:
     if device == "cpu":
         torch.set_num_threads(threads)
@@ -92,7 +94,7 @@ def evaluate_checkpoint(
         w = torch.from_numpy(read_audio(data_dir / r["audio"], target_sr=SR)).unsqueeze(0).to(device)
         with torch.inference_mode():
             mel, ml = mel_fn(w)
-            out = model(mel, ml)
+            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks)
             _ = _decode(out)
 
     total_audio_s = 0.0
@@ -109,7 +111,7 @@ def evaluate_checkpoint(
         t0 = time.perf_counter()
         with torch.inference_mode():
             mel, ml = mel_fn(w_t)
-            out = model(mel, ml)
+            out = model(mel, ml, chunk_size=chunk_size, left_chunks=left_chunks)
             hyp = _decode(out)
         dt = time.perf_counter() - t0
 
@@ -144,6 +146,8 @@ def evaluate_checkpoint(
     report = {
         "model": str(model_path),
         "decode_mode": "transducer" if use_transducer else "ctc",
+        "chunk_size": chunk_size,
+        "left_chunks": left_chunks,
         "lm": str(lm_path) if (lm_path and not use_transducer) else None,
         "beam_width": transducer_beam if use_transducer else (beam_width if lm_path else 1),
         "params": count_parameters(model),
@@ -194,6 +198,8 @@ def main() -> None:
     p.add_argument("--decode-mode", choices=("auto", "transducer", "ctc"), default="auto")
     p.add_argument("--transducer-beam", type=int, default=1, help="Beam size for Transducer decoding (1=greedy, 4=beam).")
     p.add_argument("--blank-penalty", type=float, default=0.0, help="Optional blank logit penalty for Transducer decoding.")
+    p.add_argument("--chunk-size", type=int, default=None, help="Optional 80ms streaming chunk size (e.g. 8=640ms).")
+    p.add_argument("--left-chunks", type=int, default=None, help="Optional bounded left chunks for streaming eval (e.g. 4).")
     args = p.parse_args()
     evaluate_checkpoint(
         args.model,
@@ -211,6 +217,8 @@ def main() -> None:
         decode_mode=args.decode_mode,
         transducer_beam=args.transducer_beam,
         blank_penalty=args.blank_penalty,
+        chunk_size=args.chunk_size,
+        left_chunks=args.left_chunks,
     )
 
 
