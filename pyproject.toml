@@ -12,6 +12,9 @@ dependencies = [
     "torch>=2.5",
 ]
 
+[project.scripts]
+aria-stt = "aria_stt.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8",
