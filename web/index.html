@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Aria-STT · Italian Speech-to-Text 100% Browser</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo-dot" id="statusDot"></div>
+        <div>
+          <h1>Aria-STT</h1>
+          <p class="subtitle">ASR italiano compatto · 100% locale nel browser (ONNX WebAssembly, zero server)</p>
+        </div>
+      </div>
+      <div class="badges" id="modelBadges">
+        <span class="badge badge-muted" id="badgeModel">Caricamento…</span>
+        <span class="badge badge-muted" id="badgeMode">—</span>
+        <span class="badge badge-muted" id="badgeLexicon">—</span>
+      </div>
+    </header>
+
+    <section class="loader-bar" id="loaderBar">
+      <div class="loader-text" id="loaderText">Inizializzazione modello ONNX…</div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progressFill" style="width: 5%"></div>
+      </div>
+    </section>
+
+    <main class="grid">
+      <!-- Left column: Controls & Input -->
+      <section class="card controls-card">
+        <div class="card-head">
+          <h2>Input Audio</h2>
+          <span class="hint">Spazio = avvia / ferma mic</span>
+        </div>
+
+        <div class="mic-panel">
+          <button class="btn-mic" id="btnMic" disabled>
+            <span class="mic-icon" aria-hidden="true">●</span>
+            <span id="btnMicLabel">Avvia Microfono</span>
+          </button>
+          <canvas id="waveCanvas" width="420" height="72"></canvas>
+        </div>
+
+        <div class="options-row">
+          <label class="toggle">
+            <input type="checkbox" id="chkLexicon" checked />
+            <span class="toggle-slider"></span>
+            <span class="toggle-label">Lessico 1-gramma italiano <small id="lexiconMeta">(~0.5 MB)</small></span>
+          </label>
+
+          <label class="select-wrap">
+            <span>Modalità</span>
+            <select id="selMode">
+              <option value="auto">Auto</option>
+              <option value="streaming" disabled>Streaming O(1) (v2)</option>
+              <option value="windowed">Offline / Finestra</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="dropzone" id="dropzone" tabindex="0">
+          <input type="file" id="fileInput" accept="audio/*,.flac,.wav,.mp3,.m4a,.ogg,.webm" hidden />
+          <div class="dropzone-title">Trascina qui un file audio o <span class="link">scegli dal Mac</span></div>
+          <div class="dropzone-sub">WAV, FLAC, MP3, M4A, OGG — decodifica locale 16 kHz</div>
+        </div>
+
+        <div class="samples-wrap" id="samplesWrap" hidden>
+          <div class="samples-head">Clip di esempio (FLEURS italiano)</div>
+          <div class="samples-list" id="samplesList"></div>
+          <audio id="samplePlayer" controls hidden></audio>
+        </div>
+      </section>
+
+      <!-- Right column: Transcript & Telemetry -->
+      <section class="card transcript-card">
+        <div class="card-head">
+          <h2>Trascrizione</h2>
+          <div class="head-actions">
+            <button class="btn-ghost" id="btnCopy" title="Copia testo">Copia</button>
+            <button class="btn-ghost" id="btnClear" title="Pulisci">Pulisci</button>
+          </div>
+        </div>
+
+        <div class="transcript-box" id="transcriptBox">
+          <div class="placeholder" id="placeholder">
+            Premi <strong>Avvia Microfono</strong>, trascina un file audio oppure prova una clip di esempio.
+          </div>
+          <div class="segments" id="segments"></div>
+          <div class="partial" id="partialText"></div>
+        </div>
+
+        <div class="compare-box" id="compareBox" hidden>
+          <div class="compare-label">Confronto Greedy (senza lessico)</div>
+          <div class="compare-text" id="compareGreedy"></div>
+        </div>
+
+        <div class="metrics-bar">
+          <div class="metric">
+            <span class="metric-k">Inferenza</span>
+            <span class="metric-v" id="metInfer">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-k">Decoder</span>
+            <span class="metric-v" id="metDecode">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-k">Velocità</span>
+            <span class="metric-v" id="metSpeed">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-k">Motore</span>
+            <span class="metric-v" id="metEngine">—</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
