@@ -345,3 +345,147 @@ def augment_waveform(
             x = x + n * noise_rms
 
     return np.clip(x, -1.0, 1.0).astype(np.float32)
+
+
+def _soft_limit(x: np.ndarray, knee: float = 0.85, ceiling: float = 0.99) -> np.ndarray:
+    """Linear below `knee`, smooth tanh compression above `knee` so output never hard-clips."""
+    ax = np.abs(x)
+    headroom = max(ceiling - knee, 1e-3)
+    over = np.maximum(ax - knee, 0.0)
+    limited = np.where(ax <= knee, ax, knee + headroom * np.tanh(over / headroom))
+    return (np.sign(x) * limited).astype(np.float32)
+
+
+class LiveAudioConditioner:
+    """Stateful streaming microphone front-end: 70 Hz RC high-pass + speech-gated soft AGC.
+
+    - Removes DC offset, 50/60 Hz hum, desk thumps, and breath pops with zero boundary clicks.
+    - Gently normalizes quiet or loud microphones toward `target_rms` *only* during active speech,
+      so room silence is never amplified into false triggers.
+    """
+
+    def __init__(
+        self,
+        sr: int = SR,
+        cutoff_hz: float = 70.0,
+        target_rms: float = 0.08,
+        min_gain: float = 0.5,
+        max_gain: float = 4.0,
+        enable_agc: bool = True,
+    ) -> None:
+        self.sr = sr
+        self.cutoff_hz = cutoff_hz
+        self.alpha = float(1.0 / (1.0 + 2.0 * math.pi * cutoff_hz / sr)) if cutoff_hz > 0.0 else 1.0
+        self.target_rms = target_rms
+        self.min_gain = min_gain
+        self.max_gain = max_gain
+        self.enable_agc = enable_agc
+        self._lpf_state: float | None = None
+        self.gain: float = 1.0
+
+    def reset(self) -> None:
+        self._lpf_state = None
+        self.gain = 1.0
+
+    def highpass(self, chunk: np.ndarray) -> np.ndarray:
+        """Exact stateful 1st-order RC high-pass filter via fast FFT linear convolution."""
+        x = np.asarray(chunk, dtype=np.float64)
+        n = x.size
+        if n == 0 or self.cutoff_hz <= 0.0:
+            return x.astype(np.float32)
+
+        # Initialize LPF state to first sample to prevent a turn-on transient on DC-biased mics
+        s0 = float(x[0]) if self._lpf_state is None else self._lpf_state
+        a = self.alpha
+        powers = a ** np.arange(n, dtype=np.float64)
+
+        # Exact linear convolution of (1 - a) * x with h[k] = a^k (zero-padded to avoid wrap-around)
+        n_fft = 1 << (2 * n - 1).bit_length()
+        conv = np.fft.irfft(
+            np.fft.rfft((1.0 - a) * x, n=n_fft) * np.fft.rfft(powers, n=n_fft),
+            n=n_fft,
+        )[:n]
+        lpf = s0 * (a * powers) + conv
+        self._lpf_state = float(lpf[-1])
+        return (x - lpf).astype(np.float32)
+
+    def apply_agc(self, chunk: np.ndarray, is_speech: bool) -> np.ndarray:
+        """Applies speech-gated soft gain leveling and soft peak limiting."""
+        x = np.asarray(chunk, dtype=np.float32)
+        if x.size == 0:
+            return x
+        if self.enable_agc and is_speech:
+            rms = float(np.sqrt(np.mean(x * x)))
+            if rms > 1e-4:
+                desired = min(self.max_gain, max(self.min_gain, self.target_rms / rms))
+                # Faster attack when turning down loud audio, smoother release when boosting quiet speech
+                rate = 0.28 if desired < self.gain else 0.14
+                self.gain = (1.0 - rate) * self.gain + rate * desired
+        return _soft_limit(x * self.gain)
+
+
+class AdaptiveVAD:
+    """Speech-band (300-3400 Hz) energy VAD with adaptive room-noise floor and hysteresis."""
+
+    def __init__(
+        self,
+        sr: int = SR,
+        min_rms: float = 0.006,
+        trigger_snr: float = 2.8,
+        hold_snr: float = 2.0,
+        low_hz: float = 300.0,
+        high_hz: float = 3400.0,
+        noise_ema: float = 0.06,
+    ) -> None:
+        self.sr = sr
+        self.min_rms = min_rms
+        self.trigger_snr = trigger_snr
+        self.hold_snr = hold_snr
+        self.low_hz = low_hz
+        self.high_hz = high_hz
+        self.noise_ema = noise_ema
+        self.noise_floor: float | None = None
+        self.active: bool = False
+
+    def reset(self) -> None:
+        self.noise_floor = None
+        self.active = False
+
+    def speech_band_rms(self, chunk: np.ndarray) -> float:
+        x = np.asarray(chunk, dtype=np.float32)
+        n = x.size
+        if n == 0:
+            return 0.0
+        # Hann window prevents low-frequency rumble from leaking sidelobes into 300-3400 Hz
+        win = np.hanning(n).astype(np.float32)
+        win_norm = float(np.sqrt(np.mean(win * win))) + 1e-8
+        spec = np.fft.rfft(x * win)
+        freqs = np.fft.rfftfreq(n, d=1.0 / self.sr)
+        mask = (freqs >= self.low_hz) & (freqs <= self.high_hz)
+        if not np.any(mask):
+            return float(np.sqrt(np.mean(x * x)))
+        # Parseval scaling for one-sided rfft (non-DC/non-Nyquist bins carry 2x power)
+        power = (spec.real[mask] ** 2 + spec.imag[mask] ** 2) * 2.0
+        return float(np.sqrt(np.sum(power) / (n * n)) / win_norm)
+
+    def update(self, chunk: np.ndarray) -> tuple[bool, float]:
+        """Updates VAD state on a high-passed chunk and returns `(is_speech, speech_rms)`."""
+        s_rms = self.speech_band_rms(chunk)
+        if self.noise_floor is None:
+            self.noise_floor = min(0.02, max(0.0005, s_rms))
+
+        trig = max(self.min_rms, self.noise_floor * self.trigger_snr)
+        hold = max(self.min_rms * 0.65, self.noise_floor * self.hold_snr)
+
+        if self.active:
+            is_speech = s_rms >= hold
+        else:
+            is_speech = s_rms >= trig
+
+        self.active = is_speech
+        if not is_speech:
+            # Adapt noise floor slowly during non-speech (and quickly downward if room quiets)
+            rate = 0.15 if s_rms < self.noise_floor else self.noise_ema
+            self.noise_floor = min(0.04, max(0.0005, (1.0 - rate) * self.noise_floor + rate * s_rms))
+
+        return is_speech, s_rms

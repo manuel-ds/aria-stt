@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from aria_stt.audio import SR, StreamingLogMel
+from aria_stt.audio import SR, AdaptiveVAD, LiveAudioConditioner, StreamingLogMel
 from aria_stt.transcribe import _Transcriber
 
 # ANSI palette (clean, minimal, readable on both dark and light macOS terminals)
@@ -152,8 +152,11 @@ def _run_live_windowed(
     pause_sec: float,
     update_sec: float,
     max_utt_sec: float,
+    enable_agc: bool = True,
 ) -> None:
-    """Sliding-window live loop with VAD endpointing (used for v1 or offline models)."""
+    """Sliding-window live loop with adaptive speech-band VAD and 320 ms pre-roll."""
+    cond = LiveAudioConditioner(enable_agc=enable_agc)
+    vad = AdaptiveVAD(min_rms=vad_rms)
     chunks: list[np.ndarray] = []
     total_samples = 0
     spoke = False
@@ -179,11 +182,13 @@ def _run_live_windowed(
 
     try:
         while True:
-            chunk = audio_q.get()
-            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            raw_chunk = audio_q.get()
+            hp = cond.highpass(raw_chunk)
+            is_speech, speech_rms = vad.update(hp)
+            chunk = cond.apply_agc(hp, is_speech=is_speech)
             frame_s = len(chunk) / SR
 
-            if rms >= vad_rms:
+            if is_speech:
                 spoke = True
                 silence_s = 0.0
             elif spoke:
@@ -197,7 +202,7 @@ def _run_live_windowed(
                 max_pre = int(SR * 0.32)
                 while total_samples > max_pre and len(chunks) > 1:
                     total_samples -= len(chunks.pop(0))
-                _print_status_line(rms, "", active=False)
+                _print_status_line(speech_rms, "", active=False)
                 continue
 
             utt_s = total_samples / SR
@@ -211,14 +216,14 @@ def _run_live_windowed(
                 spoke = False
                 silence_s = 0.0
                 partial_text = ""
-                _print_status_line(rms, "", active=False)
+                _print_status_line(speech_rms, "", active=False)
             elif now - last_update >= update_sec and utt_s >= 0.35:
                 last_update = now
                 pcm = np.concatenate(chunks)
                 partial_text, _ = infer_buffer(pcm)
-                _print_status_line(rms, partial_text, active=True)
+                _print_status_line(speech_rms, partial_text, active=True)
             else:
-                _print_status_line(rms, partial_text, active=True)
+                _print_status_line(speech_rms, partial_text, active=True)
     except KeyboardInterrupt:
         if spoke and total_samples >= int(SR * 0.25):
             pcm = np.concatenate(chunks)
@@ -234,8 +239,15 @@ def _run_live_streaming_onnx(
     save_path: Path | None,
     vad_rms: float,
     pause_sec: float,
+    max_utt_sec: float = 20.0,
+    enable_agc: bool = True,
+    pre_roll_sec: float = 0.32,
 ) -> None:
-    """True O(1) Emformer chunk-by-chunk live streaming loop for v2 (`model_stream_int8.onnx`)."""
+    """True O(1) Emformer chunk-by-chunk live streaming loop for v2 (`model_stream_int8.onnx`).
+
+    Applies stateful 70 Hz HPF + speech-gated soft AGC + adaptive speech-band VAD + 320 ms pre-roll
+    so opening consonants are never clipped on voice onset.
+    """
     inputs = engine.ort_sess.get_inputs()
     cache_keys = [inp.name for inp in inputs[1:]]
     win_mel = int(inputs[0].shape[1])
@@ -250,9 +262,18 @@ def _run_live_streaming_onnx(
             c[inp.name] = np.zeros(shape, dtype=dtype)
         return c
 
+    # Untimed 1-step warm-up so the very first spoken sentence avoids cold ONNX kernel init
+    warm_mel = np.zeros((1, win_mel, engine.mel_fn.n_mels), dtype=np.float32)
+    engine.ort_sess.run(None, {"mel_chunk": warm_mel, **init_caches()})
+
+    cond = LiveAudioConditioner(enable_agc=enable_agc)
+    vad = AdaptiveVAD(min_rms=vad_rms)
     stream_mel = StreamingLogMel(engine.mel_fn)
     mel_ring = np.zeros((0, engine.mel_fn.n_mels), dtype=np.float32)
     caches = init_caches()
+    pre_roll: list[np.ndarray] = []
+    pre_roll_samples = 0
+    max_pre_samples = int(SR * pre_roll_sec)
     utt_logits: list[np.ndarray] = []
     utt_infer_ms = 0.0
     utt_sec = 0.0
@@ -262,9 +283,12 @@ def _run_live_streaming_onnx(
 
     def reset_utt() -> None:
         nonlocal mel_ring, caches, utt_logits, utt_infer_ms, utt_sec, spoke, silence_s, partial_text
+        nonlocal pre_roll, pre_roll_samples
         stream_mel.reset()
         mel_ring = np.zeros((0, engine.mel_fn.n_mels), dtype=np.float32)
         caches = init_caches()
+        pre_roll = []
+        pre_roll_samples = 0
         utt_logits = []
         utt_infer_ms = 0.0
         utt_sec = 0.0
@@ -304,35 +328,55 @@ def _run_live_streaming_onnx(
             lens = torch.tensor([full.shape[1]], dtype=torch.long)
             partial_text = engine.ctc_decoder.decode_logits(full, lens)[0]
 
+    def push_audio(pcm: np.ndarray) -> None:
+        nonlocal mel_ring, utt_sec
+        if pcm.size == 0:
+            return
+        utt_sec += len(pcm) / SR
+        new_mels = stream_mel.push(pcm)[0].numpy()
+        if new_mels.shape[0] > 0:
+            mel_ring = np.concatenate([mel_ring, new_mels], axis=0)
+
     try:
         while True:
-            chunk = audio_q.get()
-            rms = float(np.sqrt(np.mean(chunk * chunk))) if chunk.size else 0.0
+            raw_chunk = audio_q.get()
+            hp = cond.highpass(raw_chunk)
+            is_speech, speech_rms = vad.update(hp)
+            chunk = cond.apply_agc(hp, is_speech=is_speech)
             frame_s = len(chunk) / SR
 
-            if rms >= vad_rms:
-                spoke = True
-                silence_s = 0.0
-            elif spoke:
-                silence_s += frame_s
-
             if not spoke:
-                _print_status_line(rms, "", active=False)
-                continue
+                if is_speech:
+                    spoke = True
+                    silence_s = 0.0
+                    # Flush 320 ms pre-roll into StreamingLogMel before the onset chunk
+                    if pre_roll:
+                        push_audio(np.concatenate(pre_roll))
+                        pre_roll.clear()
+                        pre_roll_samples = 0
+                else:
+                    pre_roll.append(chunk)
+                    pre_roll_samples += len(chunk)
+                    while pre_roll_samples > max_pre_samples and len(pre_roll) > 1:
+                        pre_roll_samples -= len(pre_roll.pop(0))
+                    _print_status_line(speech_rms, "", active=False)
+                    continue
+            else:
+                if is_speech:
+                    silence_s = 0.0
+                else:
+                    silence_s += frame_s
 
-            utt_sec += frame_s
-            new_mels = stream_mel.push(chunk)[0].numpy()
-            if new_mels.shape[0] > 0:
-                mel_ring = np.concatenate([mel_ring, new_mels], axis=0)
+            push_audio(chunk)
             step_available(flush=False)
 
-            if silence_s >= pause_sec:
+            if silence_s >= pause_sec or utt_sec >= max_utt_sec:
                 step_available(flush=True)
                 _commit_line(partial_text, utt_sec, utt_infer_ms, save_path)
                 reset_utt()
-                _print_status_line(rms, "", active=False)
+                _print_status_line(speech_rms, "", active=False)
             else:
-                _print_status_line(rms, partial_text, active=True)
+                _print_status_line(speech_rms, partial_text, active=True)
     except KeyboardInterrupt:
         if spoke:
             step_available(flush=True)
@@ -392,6 +436,8 @@ def _cmd_live(args: argparse.Namespace) -> None:
                 save_path=args.save,
                 vad_rms=args.vad_rms,
                 pause_sec=args.pause_sec,
+                max_utt_sec=args.max_utt_sec,
+                enable_agc=not args.no_agc,
             )
         else:
             _run_live_windowed(
@@ -402,6 +448,7 @@ def _cmd_live(args: argparse.Namespace) -> None:
                 pause_sec=args.pause_sec,
                 update_sec=args.update_sec,
                 max_utt_sec=args.max_utt_sec,
+                enable_agc=not args.no_agc,
             )
 
 
@@ -445,10 +492,11 @@ def main() -> None:
     p_live.add_argument("--lm-beta", type=float, default=1.0)
     p_live.add_argument("--threads", type=int, default=2)
     p_live.add_argument("--device", type=int, default=None, help="Input audio device index")
-    p_live.add_argument("--vad-rms", type=float, default=0.012, help="Microphone energy threshold")
+    p_live.add_argument("--vad-rms", type=float, default=0.006, help="Minimum speech-band VAD energy floor")
+    p_live.add_argument("--no-agc", action="store_true", help="Disable soft speech-gated microphone gain leveling")
     p_live.add_argument("--pause-sec", type=float, default=0.85, help="Silence seconds to commit a sentence")
     p_live.add_argument("--update-sec", type=float, default=0.35, help="Live refresh interval (windowed mode)")
-    p_live.add_argument("--max-utt-sec", type=float, default=14.0, help="Max utterance length (windowed mode)")
+    p_live.add_argument("--max-utt-sec", type=float, default=20.0, help="Max utterance length before auto-commit")
     p_live.add_argument("--save", type=Path, default=None, help="Append finalized transcript lines to this file")
     p_live.set_defaults(func=_cmd_live)
 
