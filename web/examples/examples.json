@@ -1,0 +1,144 @@
+{
+ "credits": {
+  "fleurs": {
+   "name": "FLEURS",
+   "by": "Google",
+   "license": "CC BY 4.0",
+   "url": "https://huggingface.co/datasets/google/fleurs"
+  },
+  "minds14": {
+   "name": "MInDS-14",
+   "by": "PolyAI",
+   "license": "CC BY 4.0",
+   "url": "https://huggingface.co/datasets/PolyAI/minds14"
+  }
+ },
+ "clips": [
+  {
+   "id": "minds14_test_0000039",
+   "source": "minds14",
+   "seconds": 8.32,
+   "short": [
+    "La banca",
+    "The bank"
+   ],
+   "kind": [
+    "Telefonata",
+    "Phone call"
+   ],
+   "shown": "Avrei bisogno di versare del denaro sul mio conto, come posso fare?",
+   "text": "avrei bisogno di versare del denaro sul mio conto come posso fare"
+  },
+  {
+   "id": "minds14_test_0000393",
+   "source": "minds14",
+   "seconds": 8.3,
+   "short": [
+    "L’indirizzo",
+    "The address"
+   ],
+   "kind": [
+    "Telefonata",
+    "Phone call"
+   ],
+   "shown": "Salve, buonasera, io vorrei cambiare il mio indirizzo. Sarebbe possibile? Grazie.",
+   "text": "salve buonasera io vorrei cambiare il mio indirizzo sarebbe possibile grazie",
+   "hero": true
+  },
+  {
+   "id": "fleurs_test_0000040",
+   "source": "fleurs",
+   "seconds": 8.52,
+   "short": [
+    "La luna",
+    "The Moon"
+   ],
+   "kind": [
+    "Lettura",
+    "Read aloud"
+   ],
+   "shown": "La superficie della luna è costituita da rocce e polvere, e il suo strato esterno si chiama crosta.",
+   "text": "la superficie della luna è costituita da rocce e polvere e il suo strato esterno si chiama crosta",
+   "hero": true
+  },
+  {
+   "id": "fleurs_test_0000178",
+   "source": "fleurs",
+   "seconds": 7.08,
+   "short": [
+    "I leoni",
+    "Lions"
+   ],
+   "kind": [
+    "Lettura",
+    "Read aloud"
+   ],
+   "shown": "I leoni sono i felini più sociali, e vivono in gruppi numerosi chiamati branchi.",
+   "text": "i leoni sono i felini più sociali e vivono in gruppi numerosi chiamati branchi",
+   "hero": true
+  },
+  {
+   "id": "fleurs_test_0000165",
+   "source": "fleurs",
+   "seconds": 9.54,
+   "short": [
+    "Il greco",
+    "Greek"
+   ],
+   "kind": [
+    "Lettura",
+    "Read aloud"
+   ],
+   "shown": "Con il progressivo declino della lingua greca, l'Occidente è stato isolato dalle sue radici greche, filosofiche e scientifiche.",
+   "text": "con il progressivo declino della lingua greca l'occidente è stato isolato dalle sue radici greche filosofiche e scientifiche",
+   "hero": true
+  },
+  {
+   "id": "fleurs_test_0000049",
+   "source": "fleurs",
+   "seconds": 10.02,
+   "short": [
+    "Il temperamatite",
+    "The sharpener"
+   ],
+   "kind": [
+    "Lettura",
+    "Read aloud"
+   ],
+   "shown": "Oggi tutti scrivono i messaggi sugli schermi dei computer, e non hanno mai la necessità di avvicinarsi a un temperamatite.",
+   "text": "oggi tutti scrivono i messaggi sugli schermi dei computer e non hanno mai la necessità di avvicinarsi a un temperamatite"
+  },
+  {
+   "id": "fleurs_test_0000119",
+   "source": "fleurs",
+   "seconds": 14.88,
+   "short": [
+    "Sigle",
+    "Acronyms"
+   ],
+   "kind": [
+    "Difficile · sigle",
+    "Hard · acronyms"
+   ],
+   "hard": true,
+   "shown": "Secondo la FAA, il sistema NextGen permetterebbe agli aerei di coprire rotte più brevi e di risparmiare milioni di galloni di carburante all'anno, riducendo così le emissioni di anidride carbonica.",
+   "text": "secondo la faa il sistema nextgen permetterebbe agli aerei di coprire rotte più brevi e di risparmiare milioni di galloni di carburante all'anno riducendo così le emissioni di anidride carbonica"
+  },
+  {
+   "id": "fleurs_test_0000084",
+   "source": "fleurs",
+   "seconds": 6.9,
+   "short": [
+    "Nomi stranieri",
+    "Foreign names"
+   ],
+   "kind": [
+    "Difficile · nomi",
+    "Hard · names"
+   ],
+   "hard": true,
+   "shown": "È stato poi trasferito all'Addenbrooke's Hospital di Cambridge.",
+   "text": "è stato poi trasferito all'addenbrooke's hospital di cambridge"
+  }
+ ]
+}

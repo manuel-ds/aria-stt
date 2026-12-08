@@ -1,18 +1,17 @@
 /**
- * Dual-mode Aria-STT Web Engine (100% client-side ONNX Runtime Web).
+ * Aria-STT in the browser: the same ONNX networks as the `aria-stt` command, run by onnxruntime-web.
  *
- * Automatically adapts to whichever checkpoint is served at `/model/`:
- *   - v1 (`model_int8.onnx` only): windowed live transcription + silence endpointing + full-utterance offline.
- *   - v2 (`model_stream_int8.onnx` + optional `model_int8.onnx`): true O(1) Emformer streaming
- *     (480 ms chunk + 160 ms lookahead, fixed KV/conv caches) + full-context offline for files.
+ *   model_int8.onnx         whole recordings, full context; also returns the phoneme draft (every 40 ms)
+ *   model_stream_int8.onnx  live audio: 480 ms chunks + 160 ms lookahead, fixed-size caches
+ *
+ * The spectrogram (mel.js) and the 2-gram beam search (ctc_decoder.js) are tested against Python.
  */
 
 import { CtcBeamDecoder, greedyDecode, loadLexiconUrl } from "./ctc_decoder.js";
 import { N_MELS, SR, StreamingLogMel, computeOfflineLogMel } from "./mel.js";
 
 /**
- * Computes exact initial O(1) streaming cache shapes for a dual-speed or standard FastConformer.
- * Matches `AriaSTT.init_stream_cache()` in `src/aria_stt/model.py`.
+ * Initial (all-zero) streaming caches, shaped like `AriaSTT.init_stream_cache()` in `src/aria_stt/model.py`.
  */
 export function buildInitialStreamCaches(ort, cfg) {
   const dualSpeed = Boolean(cfg.dual_speed);
@@ -32,10 +31,7 @@ export function buildInitialStreamCaches(ort, cfg) {
     : 0;
   const nSlow = nLayers - nFast;
 
-  const zeros = (dims) => {
-    const size = dims.reduce((a, b) => a * b, 1);
-    return new ort.Tensor("float32", new Float32Array(size), dims);
-  };
+  const zeros = (dims) => new ort.Tensor("float32", new Float32Array(dims.reduce((a, b) => a * b, 1)), dims);
 
   if (dualSpeed) {
     return {
@@ -61,469 +57,314 @@ export function buildInitialStreamCaches(ort, cfg) {
   };
 }
 
+/** Best symbol per frame: Int32Array of length T. */
+export function argmaxFrames(logits, T, V) {
+  const out = new Int32Array(T);
+  for (let t = 0; t < T; t++) {
+    const off = t * V;
+    let best = 0;
+    let bestVal = logits[off];
+    for (let v = 1; v < V; v++) {
+      if (logits[off + v] > bestVal) {
+        bestVal = logits[off + v];
+        best = v;
+      }
+    }
+    out[t] = best;
+  }
+  return out;
+}
+
+/** The two CTC rules on a frame path: merge repeats, drop blanks (id 0). Returns [{id, t}] (t = first frame). */
+export function collapsePath(path) {
+  const out = [];
+  let prev = -1;
+  for (let t = 0; t < path.length; t++) {
+    const id = path[t];
+    if (id !== 0 && id !== prev) out.push({ id, t });
+    prev = id;
+  }
+  return out;
+}
+
 export class AriaSTTWebEngine {
   constructor() {
     this.ort = null;
     this.manifest = null;
-    this.config = null;
+    this.config = {};
     this.tokens = [];
+    this.phonemes = [];
     this.melMean = null;
     this.melStd = null;
     this.lexicon = null;
-
     this.offlineSession = null;
     this.streamSession = null;
     this.streamCacheKeys = [];
-    this.hasStreaming = false;
-    this.hasOffline = false;
+  }
 
-    // Live state
-    this._liveMode = "windowed"; // "streaming" | "windowed"
-    this._useLexicon = true;
-    this._streamMel = null;
-    this._melRing = new Float32Array(0);
-    this._melRingFrames = 0;
-    this._streamCaches = null;
-    this._streamDecoder = null;
-    this._streamGreedyIds = [];
+  get hasStreaming() {
+    return this.streamSession !== null;
+  }
 
-    // Windowed live state (for v1 or forced offline-windowed mode)
-    this._pcmChunks = [];
-    this._pcmSamples = 0;
-    this._speechDetected = false;
-    this._silenceMs = 0;
-    this._lastInferTime = 0;
-    this._inferBusy = false;
+  get hasOffline() {
+    return this.offlineSession !== null;
   }
 
   /**
-   * Loads model metadata, tokenizer, Mel stats, optional 1-gram lexicon, and ONNX session(s).
-   * @param {string} baseUrl - Usually "/model"
-   * @param {(msg: string, pct: number) => void} [onProgress]
+   * Loads the manifest, tokenizer, Mel statistics, lexicon and both ONNX networks.
+   * @param {string} baseUrl folder (or URL) holding the model files and `model_manifest.json`
+   * @param {(stage: string, pct: number) => void} onProgress stages: manifest, lexicon, stream, offline, ready
+   * @param {object|null} manifest a manifest to use instead of fetching `model_manifest.json`
    */
-  async init(baseUrl = "/model", onProgress = () => {}) {
-    if (typeof window === "undefined" || !window.ort) {
-      throw new Error("onnxruntime-web (window.ort) is not loaded");
-    }
+  async init(baseUrl = "./model", onProgress = () => {}, manifest = null) {
+    if (typeof window === "undefined" || !window.ort) throw new Error("onnxruntime-web (window.ort) is not loaded");
     this.ort = window.ort;
-
-    // Single-threaded WASM works everywhere without COOP/COEP issues; multi-threaded when isolated
     this.ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 2) : 1;
     this.ort.env.wasm.simd = true;
+    const url = (name) => `${baseUrl}/${name}`;
 
-    onProgress("Lettura manifest modello…", 10);
-    const manResp = await fetch(`${baseUrl}/model_manifest.json`);
-    if (!manResp.ok) throw new Error(`Impossibile leggere ${baseUrl}/model_manifest.json (${manResp.status})`);
-    this.manifest = await manResp.json();
-    this.config = this.manifest.config || {};
+    onProgress("manifest", 5);
+    if (manifest === null) {
+      const resp = await fetch(url("model_manifest.json"));
+      if (!resp.ok) throw new Error(`can't read ${url("model_manifest.json")} (${resp.status})`);
+      manifest = await resp.json();
+    }
+    this.manifest = manifest;
+    this.config = manifest.config || {};
 
-    onProgress("Caricamento tokenizer e statistiche Mel…", 20);
-    const [tokResp, melResp] = await Promise.all([
-      fetch(`${baseUrl}/${this.manifest.tokenizer}`),
-      fetch(`${baseUrl}/${this.manifest.mel_stats}`),
+    const [tok, mel, phon] = await Promise.all([
+      fetch(url(manifest.tokenizer)).then((r) => r.json()),
+      fetch(url(manifest.mel_stats)).then((r) => r.json()),
+      manifest.phonemes ? fetch(url(manifest.phonemes)).then((r) => r.json()) : Promise.resolve(null),
     ]);
-    const tokJson = await tokResp.json();
-    const melJson = await melResp.json();
-    this.tokens = tokJson.tokens;
-    this.melMean = Float32Array.from(melJson.mean);
-    this.melStd = Float32Array.from(melJson.std);
+    this.tokens = tok.tokens;
+    this.melMean = Float32Array.from(mel.mean);
+    this.melStd = Float32Array.from(mel.std);
+    if (phon) {
+      // phoneme_vocab.json maps symbol -> id (0 is the blank)
+      this.phonemes = [];
+      for (const [sym, id] of Object.entries(phon)) this.phonemes[id] = sym;
+      this.phonemes[0] = "";
+    }
 
-    if (this.manifest.lexicon) {
-      onProgress("Caricamento lessico 1-gramma italiano (~0.5 MB)…", 35);
+    if (manifest.lexicon) {
+      onProgress("lexicon", 15);
       try {
-        this.lexicon = await loadLexiconUrl(`${baseUrl}/${this.manifest.lexicon}`);
+        this.lexicon = await loadLexiconUrl(url(manifest.lexicon));
       } catch (err) {
-        console.warn("Lexicon load failed, falling back to greedy:", err);
+        console.warn("lexicon failed to load, using greedy decoding:", err);
         this.lexicon = null;
       }
     }
 
-    const sessOpts = {
-      executionProviders: ["wasm"],
-      graphOptimizationLevel: "all",
-    };
-
-    if (this.manifest.stream_onnx) {
-      onProgress(`Caricamento ONNX streaming (${this.manifest.stream_mb} MB)…`, 55);
-      this.streamSession = await this.ort.InferenceSession.create(`${baseUrl}/${this.manifest.stream_onnx}`, sessOpts);
-      this.hasStreaming = true;
+    const opts = { executionProviders: ["wasm"], graphOptimizationLevel: "all" };
+    if (manifest.stream_onnx) {
+      onProgress("stream", 35);
+      this.streamSession = await this.ort.InferenceSession.create(url(manifest.stream_onnx), opts);
       this.streamCacheKeys = this.streamSession.inputNames.slice(1);
     }
-
-    if (this.manifest.offline_onnx) {
-      onProgress(`Caricamento ONNX offline (${this.manifest.offline_mb} MB)…`, 80);
-      this.offlineSession = await this.ort.InferenceSession.create(
-        `${baseUrl}/${this.manifest.offline_onnx}`,
-        sessOpts
-      );
-      this.hasOffline = true;
+    if (manifest.offline_onnx) {
+      onProgress("offline", 70);
+      this.offlineSession = await this.ort.InferenceSession.create(url(manifest.offline_onnx), opts);
     }
-
-    if (!this.hasStreaming && !this.hasOffline) {
-      throw new Error("Nessun modello ONNX trovato in model_manifest.json");
-    }
-
-    onProgress("Pronto!", 100);
+    if (!this.hasStreaming && !this.hasOffline) throw new Error("no ONNX model in the manifest");
+    onProgress("ready", 100);
     return this.getInfo();
   }
 
   getInfo() {
-    const padMode = this.config.mel_pad_mode || (this.hasStreaming ? "constant" : "reflect");
-    const chunkSize = this.config.stream_chunk_size ?? 6;
-    const rightCtx = this.config.stream_right_context ?? 2;
-    const leftChunks = this.config.stream_left_chunks ?? 4;
-    const cacheBytes = this.hasStreaming ? this._estimateCacheBytes() : 0;
+    const chunk = this.config.stream_chunk_size ?? 6;
+    const right = this.config.stream_right_context ?? 2;
+    let cacheBytes = 0;
+    if (this.hasStreaming) {
+      for (const t of Object.values(buildInitialStreamCaches(this.ort, this.config))) cacheBytes += t.data.byteLength;
+    }
+    const m = this.manifest || {};
     return {
-      name: this.manifest?.name || "Aria-STT",
-      hasStreaming: this.hasStreaming,
-      hasOffline: this.hasOffline,
-      offlineMb: this.manifest?.offline_mb ?? null,
-      streamMb: this.manifest?.stream_mb ?? null,
+      offlineMb: m.offline_mb ?? 0,
+      streamMb: m.stream_mb ?? 0,
+      lexiconMb: (m.lexicon_kb ?? 0) / 1024,
+      downloadMb: (m.offline_mb ?? 0) + (m.stream_mb ?? 0) + (m.lexicon_kb ?? 0) / 1024,
       lexiconWords: this.lexicon?.count ?? 0,
-      lexiconBigrams: this.lexicon?.bigramCount ?? 0,
-      lexiconOrder: this.lexicon?.order ?? 0,
-      lexiconKb: this.manifest?.lexicon_kb ?? 0,
-      padMode,
-      chunkMs: chunkSize * 80,
-      lookaheadMs: rightCtx * 80,
-      latencyMs: (chunkSize + rightCtx) * 80,
-      leftChunks,
-      cacheKb: Math.round(cacheBytes / 1024),
+      lexiconPairs: this.lexicon?.bigramCount ?? 0,
+      chunkMs: chunk * 80,
+      lookaheadMs: right * 80,
+      latencyMs: (chunk + right) * 80,
+      leftChunks: this.config.stream_left_chunks ?? 4,
+      cacheKb: Math.round(cacheBytes / 1024), // KiB, as in the README (679)
       threads: this.ort?.env?.wasm?.numThreads ?? 1,
+      hasPhonemes: this.phonemes.length > 0,
     };
   }
 
-  _estimateCacheBytes() {
-    const caches = buildInitialStreamCaches(this.ort, this.config);
-    let total = 0;
-    for (const t of Object.values(caches)) {
-      total += t.data.byteLength;
-    }
-    return total;
+  _beamDecoder(lexicon, beamWidth) {
+    return new CtcBeamDecoder(this.tokens, lexicon ? this.lexicon : null, { beamWidth, alpha: 0.35, beta: 1.8 });
   }
 
   /**
-   * Full-context offline transcription (best accuracy for uploaded files and v1).
+   * Everything about one recording, with the full-context network: the spectrogram, the phoneme draft,
+   * the word pieces frame by frame, and the text with and without the language model.
    */
-  async transcribeOffline(pcm16k, opts = {}) {
-    const useLexicon = opts.useLexicon ?? true;
+  async analyze(pcm16k, { lexicon = true } = {}) {
     const audioSec = pcm16k.length / SR;
-    if (pcm16k.length < 400) {
-      return { text: "", greedyText: "", audioSec, inferMs: 0, decodeMs: 0, rtf: 0 };
-    }
-
-    // If only streaming session exists, run chunked streaming over the full audio
-    if (!this.hasOffline && this.hasStreaming) {
-      return this._transcribeViaStreaming(pcm16k, { useLexicon });
-    }
-
-    const padMode = this.config.mel_pad_mode || "reflect";
-    const t0 = performance.now();
-    const { data: melData, frames: T } = computeOfflineLogMel(pcm16k, this.melMean, this.melStd, padMode);
-    const melTensor = new this.ort.Tensor("float32", melData, [1, T, N_MELS]);
-    const lenTensor = new this.ort.Tensor("int64", BigInt64Array.from([BigInt(T)]), [1]);
-
-    const outs = await this.offlineSession.run({ mel: melTensor, mel_lengths: lenTensor });
-    const t1 = performance.now();
-
-    const logits = outs.logits.data;
-    const tOut = Number(outs.lengths.data[0]);
     const V = this.tokens.length;
-
-    const greedyText = greedyDecode(logits, tOut, V, this.tokens);
-    let text = greedyText;
-    if (useLexicon && this.lexicon) {
-      const dec = new CtcBeamDecoder(this.tokens, this.lexicon, {
-        beamWidth: opts.beamWidth ?? 28,
-        alpha: opts.alpha ?? 0.35,
-        beta: opts.beta ?? 1.8,
-      });
-      text = dec.decode(logits, tOut);
-    }
-    const t2 = performance.now();
-    const totalMs = t2 - t0;
-    return {
-      text,
-      greedyText,
-      audioSec,
-      inferMs: t1 - t0,
-      decodeMs: t2 - t1,
-      rtf: audioSec > 0 ? totalMs / 1000 / audioSec : 0,
-    };
-  }
-
-  /** Runs the O(1) Emformer streaming graph end-to-end on a pre-recorded waveform. */
-  async _transcribeViaStreaming(pcm16k, { useLexicon = true }) {
-    const t0 = performance.now();
-    this.startLive({ useLexicon, mode: "streaming" });
-    await this.pushLiveAudio(pcm16k, 0.05);
-    const final = await this.stopLive();
-    const totalMs = performance.now() - t0;
-    const audioSec = pcm16k.length / SR;
-    return {
-      text: final.text,
-      greedyText: final.greedyText,
-      audioSec,
-      inferMs: totalMs,
-      decodeMs: 0,
-      rtf: audioSec > 0 ? totalMs / 1000 / audioSec : 0,
-    };
-  }
-
-  /** Initializes live microphone session (auto-selects O(1) streaming on v2, windowed on v1). */
-  startLive(opts = {}) {
-    this._useLexicon = opts.useLexicon ?? true;
-    const requested = opts.mode || "auto";
-    if (requested === "streaming" && this.hasStreaming) {
-      this._liveMode = "streaming";
-    } else if (requested === "windowed" && this.hasOffline) {
-      this._liveMode = "windowed";
-    } else {
-      this._liveMode = this.hasStreaming ? "streaming" : "windowed";
-    }
-
-    if (this._liveMode === "streaming") {
-      this._streamMel = new StreamingLogMel(this.melMean, this.melStd);
-      this._melRing = new Float32Array(0);
-      this._melRingFrames = 0;
-      this._streamCaches = buildInitialStreamCaches(this.ort, this.config);
-      this._streamDecoder = new CtcBeamDecoder(this.tokens, this._useLexicon ? this.lexicon : null, {
-        beamWidth: 24,
-        alpha: 0.35,
-        beta: 1.8,
-      });
-      this._streamGreedyPrev = 0;
-      this._streamGreedyPieces = [];
-    } else {
-      this._pcmChunks = [];
-      this._pcmSamples = 0;
-      this._speechDetected = false;
-      this._silenceMs = 0;
-      this._lastInferTime = 0;
-      this._inferBusy = false;
-    }
-    return this._liveMode;
-  }
-
-  setLiveUseLexicon(enabled) {
-    this._useLexicon = enabled;
-    if (this._streamDecoder) {
-      this._streamDecoder.lexicon = enabled ? this.lexicon : null;
-    }
-  }
-
-  /**
-   * Feeds a live 16 kHz PCM chunk from AudioWorklet.
-   * Returns `{ updated, committed, partial, inferMs, rtf, mode }` when new text is ready.
-   */
-  async pushLiveAudio(pcmChunk, rms = 0.0) {
-    if (this._liveMode === "streaming") {
-      return this._pushStreamingChunk(pcmChunk);
-    }
-    return this._pushWindowedChunk(pcmChunk, rms);
-  }
-
-  async _pushStreamingChunk(pcmChunk) {
-    const melOut = this._streamMel.push(pcmChunk);
-    if (melOut.frames > 0) {
-      const merged = new Float32Array(this._melRing.length + melOut.data.length);
-      merged.set(this._melRing, 0);
-      merged.set(melOut.data, this._melRing.length);
-      this._melRing = merged;
-      this._melRingFrames += melOut.frames;
-    }
-
-    const C = this.config.stream_chunk_size ?? 6;
-    const R = this.config.stream_right_context ?? 2;
-    const stepMel = 8 * C;
-    const winMel = 8 * (C + R);
-    let ranSteps = 0;
-    let totalInferMs = 0;
-
-    while (this._melRingFrames >= winMel) {
-      const melSlice = this._melRing.slice(0, winMel * N_MELS);
-      this._melRing = this._melRing.slice(stepMel * N_MELS);
-      this._melRingFrames -= stepMel;
-
+    const empty = { audioSec, text: "", greedyText: "", melFrames: 0, tOut: 0, V, path: new Int32Array(0), pieces: [] };
+    if (pcm16k.length < 1600) return empty;
+    if (!this.hasOffline) {
+      const s = this.createStream({ lexicon });
       const t0 = performance.now();
-      await this._runOneStreamStep(melSlice, winMel);
-      totalInferMs += performance.now() - t0;
-      ranSteps++;
+      await s.push(pcm16k);
+      const fin = await s.finish();
+      return { ...empty, text: fin.text, greedyText: fin.greedyText, inferMs: performance.now() - t0, decodeMs: 0 };
     }
 
-    if (ranSteps === 0) {
-      return { updated: false, mode: "streaming" };
-    }
-    const text = this._useLexicon && this.lexicon
-      ? this._streamDecoder.bestText(true)
-      : this._streamGreedyPieces.join("").replaceAll("▁", " ").replace(/\s+/g, " ").trim();
-    const stepAudioSec = (ranSteps * C * 0.08);
-    return {
-      updated: true,
-      committed: "",
-      partial: text,
-      inferMs: totalInferMs / ranSteps,
-      rtf: stepAudioSec > 0 ? totalInferMs / 1000 / stepAudioSec : 0,
-      mode: "streaming",
-    };
-  }
+    const t0 = performance.now();
+    const padMode = this.config.mel_pad_mode || "constant";
+    const { data: mel, frames: T } = computeOfflineLogMel(pcm16k, this.melMean, this.melStd, padMode);
+    const t1 = performance.now();
+    const outs = await this.offlineSession.run({
+      mel: new this.ort.Tensor("float32", mel, [1, T, N_MELS]),
+      mel_lengths: new this.ort.Tensor("int64", BigInt64Array.from([BigInt(T)]), [1]),
+    });
+    const t2 = performance.now();
 
-  async _runOneStreamStep(melSlice, winMel) {
-    const inputs = {
-      mel_chunk: new this.ort.Tensor("float32", melSlice, [1, winMel, N_MELS]),
-    };
-    for (const key of this.streamCacheKeys) {
-      inputs[key] = this._streamCaches[key];
-    }
-    const outs = await this.streamSession.run(inputs);
-    const outNames = this.streamSession.outputNames;
-    const logitsTensor = outs[outNames[0]];
-    for (let i = 0; i < this.streamCacheKeys.length; i++) {
-      this._streamCaches[this.streamCacheKeys[i]] = outs[outNames[i + 1]];
-    }
+    const tOut = Number(outs.lengths.data[0]);
+    const logits = outs.logits.data;
+    const path = argmaxFrames(logits, tOut, V);
+    const pieces = collapsePath(path).map(({ id, t }) => ({ id, t, piece: this.tokens[id] }));
+    const greedyText = greedyDecode(logits, tOut, V, this.tokens);
+    const text = lexicon && this.lexicon ? this._beamDecoder(true, 28).decode(logits, tOut) : greedyText;
+    const t3 = performance.now();
 
-    const logits = logitsTensor.data;
-    const tOut = logitsTensor.dims[1];
-    const V = this.tokens.length;
-
-    // Update greedy state
-    for (let t = 0; t < tOut; t++) {
-      const off = t * V;
-      let bestId = 0;
-      let bestVal = logits[off];
-      for (let v = 1; v < V; v++) {
-        if (logits[off + v] > bestVal) {
-          bestVal = logits[off + v];
-          bestId = v;
-        }
-      }
-      if (bestId !== 0 && bestId !== this._streamGreedyPrev) {
-        this._streamGreedyPieces.push(this.tokens[bestId]);
-      }
-      this._streamGreedyPrev = bestId;
-    }
-
-    // Update incremental 1-gram CTC beam decoder
-    this._streamDecoder.pushFrames(logits, tOut);
-  }
-
-  async _pushWindowedChunk(pcmChunk, rms) {
-    const chunkMs = (pcmChunk.length / SR) * 1000;
-    const vadThreshold = 0.012;
-
-    if (rms >= vadThreshold) {
-      this._speechDetected = true;
-      this._silenceMs = 0;
-    } else if (this._speechDetected) {
-      this._silenceMs += chunkMs;
-    }
-
-    // Keep small ~320 ms pre-roll before speech starts so the first consonant isn't clipped
-    this._pcmChunks.push(pcmChunk);
-    this._pcmSamples += pcmChunk.length;
-    if (!this._speechDetected && this._pcmSamples > SR * 0.4) {
-      const dropped = this._pcmChunks.shift();
-      this._pcmSamples -= dropped.length;
-      return { updated: false, mode: "windowed" };
-    }
-
-    if (!this._speechDetected) {
-      return { updated: false, mode: "windowed" };
-    }
-
-    const now = performance.now();
-    const shouldEndpoint = this._silenceMs >= 950 || this._pcmSamples >= SR * 14.0;
-    const shouldRefresh = now - this._lastInferTime >= 420;
-
-    if ((!shouldEndpoint && !shouldRefresh) || this._inferBusy) {
-      return { updated: false, mode: "windowed" };
-    }
-
-    this._inferBusy = true;
-    this._lastInferTime = now;
-    try {
-      const pcm = this._concatPcm();
-      const res = await this.transcribeOffline(pcm, { useLexicon: this._useLexicon });
-      if (shouldEndpoint) {
-        this._pcmChunks = [];
-        this._pcmSamples = 0;
-        this._speechDetected = false;
-        this._silenceMs = 0;
-        return {
-          updated: true,
-          committed: res.text,
-          partial: "",
-          inferMs: res.inferMs,
-          decodeMs: res.decodeMs,
-          rtf: res.rtf,
-          mode: "windowed",
-        };
-      }
-      return {
-        updated: true,
-        committed: "",
-        partial: res.text,
-        inferMs: res.inferMs,
-        decodeMs: res.decodeMs,
-        rtf: res.rtf,
-        mode: "windowed",
+    let phon = null;
+    if (outs.phoneme_logits && this.phonemes.length) {
+      const P = outs.phoneme_logits.dims[2];
+      const tPh = Math.min(outs.phoneme_logits.dims[1], tOut * 2);
+      const pPath = argmaxFrames(outs.phoneme_logits.data, tPh, P);
+      phon = {
+        tPh,
+        path: pPath,
+        items: collapsePath(pPath).map(({ id, t }) => ({ id, t, sym: this.phonemes[id] || "?" })),
       };
-    } finally {
-      this._inferBusy = false;
     }
+    return {
+      audioSec,
+      mel,
+      melFrames: T,
+      logits,
+      tOut,
+      V,
+      path,
+      pieces,
+      phon,
+      greedyText,
+      text,
+      melMs: t1 - t0,
+      inferMs: t2 - t0,
+      decodeMs: t3 - t2,
+      totalMs: t3 - t0,
+    };
   }
 
-  _concatPcm() {
-    const out = new Float32Array(this._pcmSamples);
-    let off = 0;
-    for (const c of this._pcmChunks) {
-      out.set(c, off);
-      off += c.length;
-    }
-    return out;
+  /** A live session over the streaming network (one per sentence). */
+  createStream({ lexicon = true } = {}) {
+    return new StreamSession(this, lexicon);
+  }
+}
+
+/** Live audio in, text out: 480 ms chunks with 160 ms lookahead, caches of fixed size. */
+export class StreamSession {
+  constructor(engine, lexicon) {
+    this.engine = engine;
+    this.lexicon = lexicon && engine.lexicon !== null;
+    const c = engine.config;
+    this.C = c.stream_chunk_size ?? 6;
+    this.R = c.stream_right_context ?? 2;
+    this.reset();
   }
 
-  /** Flushes remaining buffered audio and returns the final transcript. */
-  async stopLive() {
-    if (this._liveMode === "streaming") {
-      const tail = this._streamMel.flush();
-      if (tail.frames > 0) {
-        const merged = new Float32Array(this._melRing.length + tail.data.length);
-        merged.set(this._melRing, 0);
-        merged.set(tail.data, this._melRing.length);
-        this._melRing = merged;
-        this._melRingFrames += tail.frames;
-      }
+  reset() {
+    const e = this.engine;
+    this.melStream = new StreamingLogMel(e.melMean, e.melStd);
+    this.ring = new Float32Array(0);
+    this.ringFrames = 0;
+    this.caches = buildInitialStreamCaches(e.ort, e.config);
+    this.decoder = e._beamDecoder(this.lexicon, 24);
+    this.prevId = 0;
+    this.greedy = [];
+    this.steps = 0;
+    this.inferMs = 0;
+  }
 
-      const C = this.config.stream_chunk_size ?? 6;
-      const R = this.config.stream_right_context ?? 2;
-      const stepMel = 8 * C;
-      const winMel = 8 * (C + R);
+  _append(melOut) {
+    if (melOut.frames <= 0) return;
+    const merged = new Float32Array(this.ring.length + melOut.data.length);
+    merged.set(this.ring, 0);
+    merged.set(melOut.data, this.ring.length);
+    this.ring = merged;
+    this.ringFrames += melOut.frames;
+  }
 
-      if (this._melRingFrames > 0) {
-        // Pad with zeros so the final chunk + lookahead is flushed cleanly
-        const padFrames = Math.max(winMel, Math.ceil(this._melRingFrames / stepMel) * stepMel + 8 * R);
-        const padded = new Float32Array(padFrames * N_MELS);
-        padded.set(this._melRing, 0);
-        let pos = 0;
-        while (pos + winMel <= padFrames && pos < this._melRingFrames) {
-          await this._runOneStreamStep(padded.subarray(pos * N_MELS, (pos + winMel) * N_MELS), winMel);
-          pos += stepMel;
-        }
-      }
-      const greedyText = this._streamGreedyPieces.join("").replaceAll("▁", " ").replace(/\s+/g, " ").trim();
-      const text = this._useLexicon && this.lexicon ? this._streamDecoder.bestText(true) : greedyText;
-      return { text, greedyText, mode: "streaming" };
+  async _step(melSlice, win) {
+    const e = this.engine;
+    const inputs = { mel_chunk: new e.ort.Tensor("float32", melSlice, [1, win, N_MELS]) };
+    for (const k of e.streamCacheKeys) inputs[k] = this.caches[k];
+    const t0 = performance.now();
+    const outs = await e.streamSession.run(inputs);
+    this.inferMs += performance.now() - t0;
+    this.steps++;
+    const names = e.streamSession.outputNames;
+    for (let i = 0; i < e.streamCacheKeys.length; i++) this.caches[e.streamCacheKeys[i]] = outs[names[i + 1]];
+    const logits = outs[names[0]];
+    const T = logits.dims[1];
+    const V = e.tokens.length;
+    const path = argmaxFrames(logits.data, T, V);
+    for (let t = 0; t < T; t++) {
+      if (path[t] !== 0 && path[t] !== this.prevId) this.greedy.push(e.tokens[path[t]]);
+      this.prevId = path[t];
     }
+    this.decoder.pushFrames(logits.data, T);
+  }
 
-    if (this._speechDetected && this._pcmSamples >= 800) {
-      const pcm = this._concatPcm();
-      const res = await this.transcribeOffline(pcm, { useLexicon: this._useLexicon });
-      this._pcmChunks = [];
-      this._pcmSamples = 0;
-      this._speechDetected = false;
-      return { text: res.text, greedyText: res.greedyText, mode: "windowed" };
+  greedyText() {
+    return this.greedy.join("").replaceAll("▁", " ").replace(/\s+/g, " ").trim();
+  }
+
+  text(final = false) {
+    return this.lexicon ? this.decoder.bestText(final) : this.greedyText();
+  }
+
+  /** Feeds 16 kHz audio; runs every complete chunk. Returns the current best text. */
+  async push(pcm) {
+    this._append(this.melStream.push(pcm));
+    const step = 8 * this.C;
+    const win = 8 * (this.C + this.R);
+    let ran = 0;
+    while (this.ringFrames >= win) {
+      const slice = this.ring.slice(0, win * N_MELS);
+      this.ring = this.ring.slice(step * N_MELS);
+      this.ringFrames -= step;
+      await this._step(slice, win);
+      ran++;
     }
-    return { text: "", greedyText: "", mode: "windowed" };
+    return { ran, partial: ran ? this.text(false) : null };
+  }
+
+  /** Flushes the audio still waiting for its lookahead and returns the final text. */
+  async finish() {
+    this._append(this.melStream.flush());
+    const step = 8 * this.C;
+    const win = 8 * (this.C + this.R);
+    if (this.ringFrames > 0) {
+      const total = Math.max(win, Math.ceil(this.ringFrames / step) * step + 8 * this.R);
+      const padded = new Float32Array(total * N_MELS);
+      padded.set(this.ring, 0);
+      for (let pos = 0; pos + win <= total && pos < this.ringFrames; pos += step) {
+        await this._step(padded.subarray(pos * N_MELS, (pos + win) * N_MELS), win);
+      }
+    }
+    this.ring = new Float32Array(0);
+    this.ringFrames = 0;
+    return { text: this.text(true), greedyText: this.greedyText() };
   }
 }

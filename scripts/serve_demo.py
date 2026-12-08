@@ -2,13 +2,11 @@
 """Zero-dependency local HTTP server for the Aria-STT 100%-browser Web Demo.
 
 Routes:
-  /                  -> web/ static files (index.html, app.js, engine.js, mel.js, ctc_decoder.js, ...)
+  /                  -> web/ static files (index.html, app.js, engine.js, mel.js, examples/, ...)
   /model/*           -> files from --model-dir (model_int8.onnx, model_stream_int8.onnx, tokenizer.json, ...)
-  /model/model_manifest.json -> auto-generated capability manifest (detects v1 offline vs v2 Emformer streaming)
-  /samples/*         -> optional Italian FLEURS clips from data/bench/fleurs for 1-click testing
+  /model/model_manifest.json -> generated from the files found in --model-dir
 
 Usage:
-    python scripts/serve_demo.py --model-dir runs/v1_final --port 8765
     python scripts/serve_demo.py --model-dir runs/v2_emformer --port 8765
 """
 
@@ -64,48 +62,13 @@ def _build_model_manifest(model_dir: Path) -> dict:
         "mel_stats": "mel_stats.json",
         "lexicon": lexicon,
         "lexicon_kb": lexicon_kb,
+        "phonemes": "phoneme_vocab.json" if (model_dir / "phoneme_vocab.json").exists() else None,
         "config": cfg,
     }
 
 
-def _discover_samples(samples_dir: Path | None, limit: int = 5) -> tuple[list[dict], dict[str, Path]]:
-    if samples_dir is None or not (samples_dir / "manifest.jsonl").exists():
-        return [], {}
-    rows = [
-        json.loads(line)
-        for line in (samples_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    chosen = [
-        r
-        for r in rows
-        if r.get("source", "fleurs") == "fleurs"
-        and 3.5 <= float(r.get("seconds", 0)) <= 10.0
-        and not r.get("discarded")
-    ][:limit]
-    index: list[dict] = []
-    file_map: dict[str, Path] = {}
-    for i, r in enumerate(chosen, 1):
-        audio_path = samples_dir / r["audio"]
-        if not audio_path.exists():
-            continue
-        fname = f"sample_{i}{audio_path.suffix}"
-        file_map[fname] = audio_path
-        index.append(
-            {
-                "label": f"Clip {i}",
-                "url": f"/samples/{fname}",
-                "seconds": float(r["seconds"]),
-                "text": r.get("text", ""),
-            }
-        )
-    return index, file_map
-
-
-def make_handler(model_dir: Path, samples_dir: Path | None):
+def make_handler(model_dir: Path):
     manifest_bytes = json.dumps(_build_model_manifest(model_dir), indent=2).encode("utf-8")
-    sample_index, sample_files = _discover_samples(samples_dir)
-    sample_index_bytes = json.dumps(sample_index).encode("utf-8")
 
     class DemoHandler(BaseHTTPRequestHandler):
         def _send_bytes(self, data: bytes, content_type: str, extra_headers: dict[str, str] | None = None) -> None:
@@ -154,18 +117,6 @@ def make_handler(model_dir: Path, samples_dir: Path | None):
                 self._send_file(target)
                 return
 
-            if req_path == "/samples/index.json":
-                self._send_bytes(sample_index_bytes, "application/json; charset=utf-8")
-                return
-
-            if req_path.startswith("/samples/"):
-                fname = req_path[len("/samples/") :]
-                if fname in sample_files:
-                    self._send_file(sample_files[fname])
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
-                return
-
             rel = "index.html" if req_path in ("/", "") else req_path.lstrip("/")
             target = (WEB_DIR / rel).resolve()
             if not str(target).startswith(str(WEB_DIR.resolve())):
@@ -183,17 +134,15 @@ def make_handler(model_dir: Path, samples_dir: Path | None):
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Serve Aria-STT 100%-browser Web Demo")
-    p.add_argument("--model-dir", type=Path, default=REPO_ROOT / "runs" / "v1_final")
-    p.add_argument("--samples-dir", type=Path, default=REPO_ROOT / "data" / "bench")
+    p.add_argument("--model-dir", type=Path, default=REPO_ROOT / "runs" / "v2_emformer")
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     args = p.parse_args()
 
     model_dir = args.model_dir.resolve()
-    samples_dir = args.samples_dir.resolve() if args.samples_dir.exists() else None
     manifest = _build_model_manifest(model_dir)
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(model_dir, samples_dir))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(model_dir))
     print(f"Aria-STT Web Demo -> http://{args.host}:{args.port}")
     print(f"  Model dir : {model_dir}")
     print(f"  Offline   : {manifest['offline_onnx']} ({manifest['offline_mb']} MB)")
