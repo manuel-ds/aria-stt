@@ -93,12 +93,16 @@ export function parseLexiconTsv(text) {
 export async function loadLexiconUrl(url) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`Failed to fetch lexicon ${url}: ${resp.status}`);
+  // Some static hosts serve .gz files with `Content-Encoding: gzip`, so the browser has already
+  // decompressed them: look at the bytes (gzip starts with 1f 8b) instead of trusting the file name.
+  const bytes = new Uint8Array(await resp.arrayBuffer());
   let text;
-  if (url.endsWith(".gz") && typeof DecompressionStream !== "undefined") {
-    const stream = resp.body.pipeThrough(new DecompressionStream("gzip"));
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (typeof DecompressionStream === "undefined") throw new Error("this browser can't decompress gzip");
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
     text = await new Response(stream).text();
   } else {
-    text = await resp.text();
+    text = new TextDecoder().decode(bytes);
   }
   return parseLexiconTsv(text);
 }

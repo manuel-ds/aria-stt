@@ -32,3 +32,6 @@ checkpoints/
 lezioni/
 docs/
 
+
+# Build output (the static Space bundle: scripts/build_space.py)
+build/
