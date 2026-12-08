@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Offline agreement filter using NVIDIA NeMo `stt_it_fastconformer_hybrid_large_pc` (115M, CC-BY-4.0).
+"""Fast direct-PyTorch offline agreement filter using NVIDIA NeMo 115M (CC-BY-4.0).
 
-Designed to run inside an isolated virtualenv (`/workspace/nemo_venv/bin/python`) with zero
-dependency on `aria_stt` so NeMo's pinned torch/lightning versions never clash with training.
+Uses a multi-worker PyTorch DataLoader (reading FLACs in parallel across 16 CPU workers) and
+calls `asr.preprocessor` (fp32) + `asr.encoder` + `asr.ctc_decoder` (bf16) directly on GPU —
+eliminating NeMo Lhotse DataLoader restart overhead (~1,000-2,000x RT on Blackwell/4090!).
 
-Sorts train clips by duration for fast GPU batching (~400-600x RT on A40/4090), normalizes both
-reference and NeMo `_pc` output identically (stripping punctuation/case and spelling digits if
-`num2words` is installed), records `nemo_text` and `nemo_cer`, and marks clips with `cer > max_cer`
-as `discarded="nemo_cer"`. Fully resumable.
+Appends lightweight JSONL rows to `<data>/nemo_scores.jsonl` every few thousand clips (100%
+resumable, avoids rewriting the 585 MB manifest.jsonl over network storage), then atomically
+merges all scores into `manifest.jsonl` once at the end.
 
 Usage:
-    /workspace/nemo_venv/bin/python scripts/filter_nemo.py \
-        --data /workspace/data/v2 --sources yodas_granary_ast,voxpopuli --max-cer 0.15 --batch-size 32
+    /tmp/nemo_venv/bin/python scripts/filter_nemo.py \
+        --data /workspace/data/v2 --sources yodas_granary_ast,voxpopuli \
+        --max-cer 0.15 --batch-size 96 --num-workers 16
 """
 
 from __future__ import annotations
@@ -24,7 +25,10 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
 import torch
+from torch.utils.data import DataLoader, Dataset
 
 _APOSTROPHE_RE = re.compile(r"[\u2018\u2019\u201B\u02BC`´]")
 _ALLOWED_RE = re.compile(r"[^a-zàèéìòóù'\s]")
@@ -90,19 +94,58 @@ def write_manifest(path: Path, rows: list[dict]) -> None:
     tmp.replace(path)
 
 
+class _FlacDataset(Dataset):
+    def __init__(self, data_dir: Path, rows: list[dict], indices: list[int]) -> None:
+        self.data_dir = data_dir
+        self.rows = rows
+        self.indices = indices
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, pos: int) -> tuple[int, np.ndarray]:
+        row_idx = self.indices[pos]
+        wav, _ = sf.read(str(self.data_dir / self.rows[row_idx]["audio"]), dtype="float32", always_2d=False)
+        if wav.ndim == 2:
+            wav = wav.mean(axis=1)
+        return row_idx, wav
+
+
+def _collate(items: list[tuple[int, np.ndarray]]) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+    idxs = [it[0] for it in items]
+    lens = torch.tensor([len(it[1]) for it in items], dtype=torch.long)
+    max_len = int(lens.max().item())
+    batch = torch.zeros((len(items), max_len), dtype=torch.float32)
+    for i, (_, wav) in enumerate(items):
+        batch[i, : len(wav)] = torch.from_numpy(wav)
+    return idxs, batch, lens
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="Filter Italian ASR manifest by agreement with NeMo 115M.")
+    p = argparse.ArgumentParser(description="Fast NeMo 115M CTC agreement filter for Italian ASR manifests.")
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--sources", type=str, default="yodas_granary_ast,voxpopuli")
     p.add_argument("--model", type=str, default="nvidia/stt_it_fastconformer_hybrid_large_pc")
     p.add_argument("--max-cer", type=float, default=0.15)
-    p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--save-every", type=int, default=2000)
+    p.add_argument("--batch-size", type=int, default=96)
+    p.add_argument("--num-workers", type=int, default=16)
+    p.add_argument("--log-every", type=int, default=4000)
     args = p.parse_args()
 
     manifest_path = args.data / "manifest.jsonl"
+    scores_path = args.data / "nemo_scores.jsonl"
+
     rows = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     target_sources = {s.strip() for s in args.sources.split(",") if s.strip()}
+
+    scored_map: dict[str, dict] = {}
+    if scores_path.exists():
+        for line in scores_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                scored_map[rec["id"]] = rec
+        if scored_map:
+            print(f"Resuming with {len(scored_map):,} pre-scored clips from {scores_path.name}", flush=True)
 
     todo = [
         i
@@ -111,61 +154,116 @@ def main() -> None:
         and not r.get("discarded")
         and r["source"] in target_sources
         and "nemo_cer" not in r
+        and r["id"] not in scored_map
     ]
-    if not todo:
-        print("All eligible clips already scored by NeMo.")
-        return
 
-    # Sort by duration so each GPU batch has minimal padding waste
-    todo.sort(key=lambda i: float(rows[i].get("seconds", 0.0)))
-    total_audio_h = sum(float(rows[i].get("seconds", 0.0)) for i in todo) / 3600.0
-    print(f"Scoring {len(todo):,} clips ({total_audio_h:.2f}h) from {sorted(target_sources)} with {args.model}...")
+    if todo:
+        # Sort by duration so each GPU batch has minimal padding waste
+        todo.sort(key=lambda i: float(rows[i].get("seconds", 0.0)))
+        total_audio_h = sum(float(rows[i].get("seconds", 0.0)) for i in todo) / 3600.0
+        print(
+            f"Scoring {len(todo):,} clips ({total_audio_h:.2f}h) from {sorted(target_sources)} "
+            f"with {args.model} (direct bf16 CTC, batch={args.batch_size}, workers={args.num_workers})...",
+            flush=True,
+        )
 
-    import nemo.collections.asr as nemo_asr
+        import nemo.collections.asr as nemo_asr
 
-    asr = nemo_asr.models.ASRModel.from_pretrained(args.model)
-    if torch.cuda.is_available():
-        asr = asr.cuda()
-    asr = asr.eval()
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        asr = nemo_asr.models.ASRModel.from_pretrained(args.model).cuda().eval()
+        tokenizer = asr.tokenizer
+        blank_id = int(asr.ctc_decoder.num_classes_with_blank - 1)
 
-    t0 = time.perf_counter()
-    done = 0
-    done_sec = 0.0
-    discarded_counts: Counter[str] = Counter()
-    kept_counts: Counter[str] = Counter()
+        ds = _FlacDataset(args.data, rows, todo)
+        loader = DataLoader(
+            ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=True,
+            prefetch_factor=4,
+            persistent_workers=args.num_workers > 0,
+            collate_fn=_collate,
+        )
 
-    for start in range(0, len(todo), args.batch_size):
-        chunk = todo[start : start + args.batch_size]
-        paths = [str(args.data / rows[i]["audio"]) for i in chunk]
-        hyps = asr.transcribe(paths, batch_size=len(paths), verbose=False)
-        texts = [h.text if hasattr(h, "text") else str(h) for h in hyps]
+        t0 = time.perf_counter()
+        done = 0
+        next_log = args.log_every
+        done_sec = 0.0
+        discarded_counts: Counter[str] = Counter()
+        kept_counts: Counter[str] = Counter()
 
-        for i, raw_hyp in zip(chunk, texts):
-            r = rows[i]
-            ref_norm = normalize_it(r["text"])
-            hyp_norm = normalize_it(raw_hyp)
-            cer = char_cer(ref_norm, hyp_norm)
-            r["nemo_text"] = hyp_norm
-            r["nemo_cer"] = round(cer, 4)
-            if cer > args.max_cer or len(hyp_norm) < 2:
-                r["discarded"] = "nemo_cer"
-                discarded_counts[r["source"]] += 1
-            else:
-                kept_counts[r["source"]] += 1
-            done_sec += float(r.get("seconds", 0.0))
+        with scores_path.open("a", encoding="utf-8") as sf_out, torch.inference_mode():
+            for row_idxs, wavs, lens in loader:
+                wavs_gpu = wavs.cuda(non_blocking=True)
+                lens_gpu = lens.cuda(non_blocking=True)
 
-        done += len(chunk)
-        if done % args.save_every < args.batch_size or done == len(todo):
-            write_manifest(manifest_path, rows)
-            dt = max(time.perf_counter() - t0, 1e-6)
-            rtfx = done_sec / dt
-            print(
-                f"  [{done:,}/{len(todo):,}] {done_sec / 3600:.2f}h / {total_audio_h:.2f}h "
-                f"({rtfx:.0f}x RT) | kept={dict(kept_counts)} discarded={dict(discarded_counts)}",
-                flush=True,
-            )
+                # Keep STFT/log-Mel preprocessor in fp32; run Conformer encoder + CTC head in bf16
+                processed, proc_len = asr.preprocessor(input_signal=wavs_gpu, length=lens_gpu)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    encoded, enc_len = asr.encoder(audio_signal=processed, length=proc_len)
+                    log_probs = asr.ctc_decoder(encoder_output=encoded)
 
-    print("NeMo agreement filtering complete.")
+                preds = log_probs.argmax(dim=-1).cpu()
+                enc_lens = enc_len.cpu().tolist()
+
+                for b_i, row_idx in enumerate(row_idxs):
+                    r = rows[row_idx]
+                    seq = preds[b_i, : int(enc_lens[b_i])]
+                    collapsed = torch.unique_consecutive(seq)
+                    ids = [int(x) for x in collapsed.tolist() if x != blank_id]
+                    raw_hyp = tokenizer.ids_to_text(ids)
+
+                    ref_norm = normalize_it(r["text"])
+                    hyp_norm = normalize_it(raw_hyp)
+                    cer = char_cer(ref_norm, hyp_norm)
+                    disc = "nemo_cer" if (cer > args.max_cer or len(hyp_norm) < 2) else None
+                    rec = {
+                        "id": r["id"],
+                        "nemo_text": hyp_norm,
+                        "nemo_cer": round(cer, 4),
+                        "discarded": disc,
+                    }
+                    scored_map[r["id"]] = rec
+                    sf_out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    if disc:
+                        discarded_counts[r["source"]] += 1
+                    else:
+                        kept_counts[r["source"]] += 1
+                    done_sec += float(r.get("seconds", 0.0))
+
+                done += len(row_idxs)
+                if done >= next_log or done == len(todo):
+                    sf_out.flush()
+                    next_log = done + args.log_every
+                    dt = max(time.perf_counter() - t0, 1e-6)
+                    rtfx = done_sec / dt
+                    eta_min = ((total_audio_h * 3600.0 - done_sec) / max(rtfx, 1.0)) / 60.0
+                    print(
+                        f"  [{done:,}/{len(todo):,}] {done_sec / 3600:.2f}h / {total_audio_h:.2f}h "
+                        f"({rtfx:.0f}x RT, ETA {eta_min:.1f}m) | kept={dict(kept_counts)} discarded={dict(discarded_counts)}",
+                        flush=True,
+                    )
+    else:
+        print("All eligible clips already scored by NeMo — applying sidecar to manifest.", flush=True)
+
+    applied = 0
+    for r in rows:
+        rec = scored_map.get(r["id"])
+        if rec is None:
+            continue
+        r["nemo_text"] = rec["nemo_text"]
+        r["nemo_cer"] = rec["nemo_cer"]
+        if rec["discarded"]:
+            r["discarded"] = rec["discarded"]
+        applied += 1
+
+    if applied > 0:
+        write_manifest(manifest_path, rows)
+        print(f"Merged {applied:,} NeMo scores into {manifest_path}", flush=True)
+
+    print("NeMo agreement filtering complete.", flush=True)
     for src in sorted(target_sources):
         kept_h = sum(
             float(r["seconds"])
@@ -177,7 +275,7 @@ def main() -> None:
             for r in rows
             if r["split"] == "train" and r["source"] == src and r.get("discarded") == "nemo_cer"
         ) / 3600.0
-        print(f"  {src:20s}: kept {kept_h:6.2f}h | discarded {disc_h:6.2f}h")
+        print(f"  {src:20s}: kept {kept_h:6.2f}h | discarded {disc_h:6.2f}h", flush=True)
 
 
 if __name__ == "__main__":

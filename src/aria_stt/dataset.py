@@ -26,6 +26,7 @@ import random
 import re
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -192,6 +193,30 @@ def min_ctc_frames(target_ids: list[int]) -> int:
 # ---------------------------------------------------------------------------
 
 
+class _AsyncFlacWriter:
+    """Bounded thread pool for concurrent FLAC writes (hides network-volume open/write latency)."""
+
+    def __init__(self, max_workers: int = 6, max_pending: int = 32):
+        self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        self._pending: list[Future] = []
+        self._max_pending = max_pending
+
+    def submit(self, path: str, wav: np.ndarray) -> None:
+        self._pending.append(self._pool.submit(sf.write, path, wav, SR, format="FLAC", subtype="PCM_16"))
+        if len(self._pending) >= self._max_pending:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        pending, self._pending = self._pending, []
+        for fut in pending:
+            fut.result()
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+
+
 def _decode_hf_audio(audio_obj: dict) -> tuple[np.ndarray, int]:
     """Decodes an HF datasets audio entry (either decoded dict with array/sampling_rate or raw bytes)."""
     if "array" in audio_obj and audio_obj["array"] is not None:
@@ -264,6 +289,7 @@ def download_sources(
             )
             for attempt in range(6):
                 pending: list[dict] = []
+                writer = _AsyncFlacWriter(max_workers=6, max_pending=32)
                 try:
                     ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
                     ds = ds.cast_column("audio", Audio(decode=False))
@@ -303,7 +329,7 @@ def download_sources(
                             continue
 
                         rel_audio = f"audio/{clip_id}.flac"
-                        sf.write(str(out_dir / rel_audio), wav, SR, format="FLAC", subtype="PCM_16")
+                        writer.submit(str(out_dir / rel_audio), wav)
                         row = {
                             "id": clip_id,
                             "audio": rel_audio,
@@ -320,12 +346,14 @@ def download_sources(
                         acc[target_split] += secs
                         added += 1
                         if len(pending) >= 500:
+                            writer.flush()
                             append_manifest(out_dir, pending)
                             pending.clear()
                             print(
                                 f"   {src_name}: +{added} clips "
                                 f"(tr={acc['train'] / 3600:.2f}h va={acc['validation'] / 3600:.2f}h te={acc['test'] / 3600:.2f}h)"
                             )
+                    writer.flush()
                     append_manifest(out_dir, pending)
                     print(
                         f"   done {src_name}: +{added} clips "
@@ -333,6 +361,7 @@ def download_sources(
                     )
                     break
                 except Exception as exc:
+                    writer.flush()
                     append_manifest(out_dir, pending)
                     if "429" in str(exc) and attempt < 5:
                         wait_s = 45 * (attempt + 1)
@@ -340,6 +369,8 @@ def download_sources(
                         time.sleep(wait_s)
                         continue
                     raise
+                finally:
+                    writer._pool.shutdown(wait=True)
             continue
 
         for target_split, hf_split in spec["splits"].items():
@@ -365,6 +396,7 @@ def download_sources(
 
             for attempt in range(6):
                 pending = []
+                writer = _AsyncFlacWriter(max_workers=6, max_pending=32)
                 try:
                     ds = load_dataset(spec["repo"], spec["config"], split=hf_split, streaming=True)
                     # Decode raw audio bytes directly via libsndfile (MP3/FLAC/OGG/WAV) so we never depend on torchcodec
@@ -400,7 +432,7 @@ def download_sources(
                             continue
 
                         rel_audio = f"audio/{clip_id}.flac"
-                        sf.write(str(out_dir / rel_audio), wav, SR, format="FLAC", subtype="PCM_16")
+                        writer.submit(str(out_dir / rel_audio), wav)
                         speaker = f"{src_name}:{_first_field(item, spec['speaker_keys'], default=str(idx))}"
                         row = {
                             "id": clip_id,
@@ -418,14 +450,17 @@ def download_sources(
                         acc_sec += secs
                         added += 1
                         if len(pending) >= 500:
+                            writer.flush()
                             append_manifest(out_dir, pending)
                             pending.clear()
                             print(f"   {src_name}/{target_split}: {added} clips ({acc_sec / 3600:.2f} h)")
 
+                    writer.flush()
                     append_manifest(out_dir, pending)
                     print(f"   done {src_name}/{target_split}: +{added} clips ({acc_sec / 3600:.2f} h total)")
                     break
                 except Exception as exc:
+                    writer.flush()
                     append_manifest(out_dir, pending)
                     if "429" in str(exc) and attempt < 5:
                         wait_s = 45 * (attempt + 1)
@@ -433,6 +468,8 @@ def download_sources(
                         time.sleep(wait_s)
                         continue
                     raise
+                finally:
+                    writer._pool.shutdown(wait=True)
     return rows
 
 
