@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import queue
 from types import SimpleNamespace
 
 import numpy as np
 
-from aria_stt.audio import SR, AdaptiveVAD, LiveAudioConditioner, LogMelSpectrogram
-from aria_stt.cli import _run_live_streaming_onnx
+from aria_stt.audio import SR, AdaptiveVAD, LiveAudioConditioner
+from aria_stt.ctc import GreedyDecoder
+from aria_stt.dsp import LogMel
+from aria_stt.engine import LiveRecognizer, StreamState
 
 
 def test_highpass_matches_exact_recurrence_and_is_chunk_invariant():
@@ -99,8 +100,8 @@ def test_adaptive_vad_rejects_rumble_and_detects_speech_band():
     assert is_speech
 
 
-def test_streaming_cli_preroll_preserves_audio_before_vad_trigger():
-    """Verify _run_live_streaming_onnx flushes 320 ms pre-roll into StreamingLogMel on onset."""
+def test_live_recognizer_preroll_preserves_audio_before_vad_trigger():
+    """LiveRecognizer feeds the 320 ms pre-roll into the streaming Mel before the onset chunk."""
     recorded_mels: list[np.ndarray] = []
 
     class _FakeInput:
@@ -117,51 +118,25 @@ def test_streaming_cli_preroll_preserves_audio_before_vad_trigger():
             recorded_mels.append(feed["mel_chunk"].copy())
             return [np.zeros((1, 6, 32), dtype=np.float32), np.zeros((1, 4, 8), dtype=np.float32)]
 
-    class _FakeDecoder:
-        def decode_logits(self, _logits, _lens):
-            return ["ciao"]
+    fake_model = SimpleNamespace(stream=_FakeSession(), mel=LogMel(pad_mode="constant"), tokens=["<blank>"] * 32)
+    fake_model.new_stream = lambda: StreamState(fake_model)  # type: ignore[arg-type]
+    rec = LiveRecognizer(fake_model, GreedyDecoder(["<blank>"] * 32), pause_sec=0.85, pre_roll_sec=0.32)  # type: ignore[arg-type]
 
-    mel_fn = LogMelSpectrogram(pad_mode="constant")
-    fake_engine = SimpleNamespace(
-        ort_sess=_FakeSession(),
-        mel_fn=mel_fn,
-        ctc_decoder=_FakeDecoder(),
-    )
-
-    audio_q: queue.Queue[np.ndarray] = queue.Queue()
     t = np.arange(1280, dtype=np.float32) / SR
-    # 5 quiet chunks (400 ms, pre-roll keeps last 320 ms = 4 chunks)
+    # 5 quiet chunks (400 ms, pre-roll keeps the last 320 ms = 4 chunks)
     for _ in range(5):
-        audio_q.put(np.zeros(1280, dtype=np.float32))
-    # 4 voiced chunks (320 ms) -> with 320 ms pre-roll = 640 ms (>= 64 mel frames -> triggers 1 step!)
+        assert not rec.feed(np.zeros(1280, dtype=np.float32)).speaking
+    # 4 voiced chunks (320 ms) -> with 320 ms pre-roll = 640 ms (>= 64 mel frames -> triggers 1 step)
     voiced = (0.08 * np.sin(2.0 * np.pi * 900.0 * t)).astype(np.float32)
     for _ in range(4):
-        audio_q.put(voiced)
+        rec.feed(voiced)
+    rec.finish()  # closes the utterance: pads the tail and runs the first real step
 
-    # Stop loop cleanly right after consuming the queued chunks via KeyboardInterrupt
-    orig_get = audio_q.get
-
-    def _get_or_stop():
-        if audio_q.empty():
-            raise KeyboardInterrupt
-        return orig_get()
-
-    audio_q.get = _get_or_stop  # type: ignore[method-assign]
-
-    _run_live_streaming_onnx(
-        engine=fake_engine,  # type: ignore[arg-type]
-        audio_q=audio_q,
-        save_path=None,
-        vad_rms=0.006,
-        pause_sec=0.85,
-        pre_roll_sec=0.32,
-    )
-
-    # recorded_mels[0] is warm-up; recorded_mels[1] is the first real chunk (must include pre-roll + onset!)
+    # recorded_mels[0] is the warm-up; recorded_mels[1] is the first real chunk (pre-roll + onset)
     assert len(recorded_mels) >= 2
     first_real = recorded_mels[1][0]  # [64, 80]
-    # Without pre-roll, 320 ms of voice alone is only ~32 mel frames (wouldn't reach 64 frames before flush).
-    # With 320 ms pre-roll, the leading ~28 frames are quiet pre-roll and frames ~34..60 contain strong voice energy.
+    # Without pre-roll, 320 ms of voice alone is only ~32 mel frames (wouldn't reach 64 frames).
+    # With it, the leading ~28 frames are quiet pre-roll and frames ~34..60 carry the voice.
     lead_peak = float(np.max(first_real[:20]))
     voice_peak = float(np.max(first_real[35:60]))
     assert voice_peak > lead_peak + 1.5

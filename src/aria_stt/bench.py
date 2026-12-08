@@ -160,7 +160,7 @@ class AriaOnnxEngine:
         with torch.inference_mode():
             mel, ml = self.mel_fn(torch.from_numpy(wav).unsqueeze(0))
         logits, out_lens = self.sess.run(
-            None,
+            ["logits", "lengths"],
             {"mel": mel.numpy(), "mel_lengths": ml.numpy()},
         )
         return self.decoder.decode_logits(

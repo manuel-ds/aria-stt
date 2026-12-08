@@ -11,7 +11,6 @@ from aria_stt.dataset import prepare_dataset, write_manifest
 from aria_stt.eval import evaluate_checkpoint
 from aria_stt.model import AriaSTT, Config
 from aria_stt.train import build_parser, train
-from aria_stt.transcribe import transcribe_file
 
 
 def test_mixed_speech_and_silence_ctc_loss_finite():
@@ -107,8 +106,3 @@ def test_train_resume_eval_and_transcribe_e2e(tmp_path: Path):
     assert report["clips"] == 2
     assert report["rtfx"] > 0.0
 
-    # Transcribe one file directly
-    text, dur, elapsed = transcribe_file(data_dir / "audio" / "s_0.flac", ckpt, device="cpu", threads=1)
-    assert isinstance(text, str)
-    assert abs(dur - 2.0) < 0.05
-    assert elapsed > 0.0

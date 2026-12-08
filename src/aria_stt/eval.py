@@ -1,8 +1,9 @@
 """Evaluation & CPU RTFx benchmarking for Aria-STT checkpoints.
 
 Usage:
-    uv run python -m aria_stt.eval --model runs/pilot_v0/best.safetensors --data data/pilot --split test
-    uv run python -m aria_stt.eval --model runs/pilot_v0/best.safetensors --data data/pilot --split test --source fleurs
+    uv run python -m aria_stt.eval --model runs/v2_emformer/best.safetensors --data data/v2 --split test
+    uv run python -m aria_stt.eval --model runs/v2_emformer/best.safetensors --data data/v2 --split test --source fleurs \
+        --chunk-size 6 --left-chunks 4 --right-context 2 --lm runs/v2_emformer/lm_4gram_light.binary
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import torch
 
 from aria_stt.audio import SR, LogMelSpectrogram, read_audio
 from aria_stt.dataset import load_mel_stats, read_manifest
-from aria_stt.decode import CTCDecoder, TransducerDecoder
+from aria_stt.decode import CTCDecoder
 from aria_stt.model import count_parameters, load_model
 from aria_stt.text import Tokenizer, cer_counts, edit_ops, wer_counts
 
@@ -34,9 +35,6 @@ def evaluate_checkpoint(
     beam_width: int = 32,
     lm_alpha: float = 0.35,
     lm_beta: float = 1.0,
-    decode_mode: str = "auto",
-    transducer_beam: int = 1,
-    blank_penalty: float = 0.0,
     chunk_size: int | None = None,
     left_chunks: int | None = None,
     right_context: int = 0,
@@ -59,20 +57,7 @@ def evaluate_checkpoint(
     mel_fn = LogMelSpectrogram(pad_mode=model.c.mel_pad_mode).to(device)
     mel_fn.set_stats(mel_mean, mel_std)
 
-    use_transducer = (decode_mode == "transducer") or (
-        decode_mode == "auto" and model.c.transducer and lm_path is None
-    )
-    if use_transducer and not model.c.transducer:
-        raise SystemExit("Requested --decode-mode transducer, but checkpoint has transducer=False.")
-
-    ctc_decoder = None if use_transducer else CTCDecoder(
-        tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta
-    )
-    rnnt_decoder = (
-        TransducerDecoder(tokenizer, beam_size=transducer_beam, blank_penalty=blank_penalty)
-        if use_transducer
-        else None
-    )
+    ctc_decoder = CTCDecoder(tokenizer, lm_path=lm_path, beam_width=beam_width, alpha=lm_alpha, beta=lm_beta)
 
     rows = [
         r
@@ -85,9 +70,6 @@ def evaluate_checkpoint(
         raise SystemExit(f"No clips found for split={split!r}, source={source!r} in {data_dir}")
 
     def _decode(out: dict[str, object]) -> str:
-        if rnnt_decoder is not None:
-            return rnnt_decoder.decode_hidden(model, out["hidden"], out["lengths"])[0]  # type: ignore[arg-type]
-        assert ctc_decoder is not None
         return ctc_decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
 
     # Untimed warm-up on first 2 clips
@@ -146,12 +128,12 @@ def evaluate_checkpoint(
     worst = sorted(scored_rows, key=lambda x: x["wer"], reverse=True)[:15]
     report = {
         "model": str(model_path),
-        "decode_mode": "transducer" if use_transducer else "ctc",
+        "decode_mode": "ctc",
         "chunk_size": chunk_size,
         "left_chunks": left_chunks,
         "right_context": right_context,
-        "lm": str(lm_path) if (lm_path and not use_transducer) else None,
-        "beam_width": transducer_beam if use_transducer else (beam_width if lm_path else 1),
+        "lm": str(lm_path) if lm_path else None,
+        "beam_width": beam_width if lm_path else 1,
         "params": count_parameters(model),
         "split": split,
         "source": source or "all",
@@ -170,7 +152,7 @@ def evaluate_checkpoint(
         "worst_examples": worst,
     }
 
-    mode_tag = f"transducer/b{transducer_beam}" if use_transducer else ("ctc+lm" if lm_path else "ctc")
+    mode_tag = "ctc+lm" if lm_path else "ctc"
     print(
         f"[{report['source']}/{split} ({mode_tag})] clips={len(rows)} | WER={wer_val * 100:.2f}% "
         f"(S={tot_s} D={tot_d} I={tot_i} / {tot_words}) | CER={cer_val * 100:.2f}% | "
@@ -197,9 +179,6 @@ def main() -> None:
     p.add_argument("--beam-width", type=int, default=32)
     p.add_argument("--lm-alpha", type=float, default=0.35)
     p.add_argument("--lm-beta", type=float, default=1.0)
-    p.add_argument("--decode-mode", choices=("auto", "transducer", "ctc"), default="auto")
-    p.add_argument("--transducer-beam", type=int, default=1, help="Beam size for Transducer decoding (1=greedy, 4=beam).")
-    p.add_argument("--blank-penalty", type=float, default=0.0, help="Optional blank logit penalty for Transducer decoding.")
     p.add_argument("--chunk-size", type=int, default=None, help="Optional 80ms streaming chunk size (e.g. 6=480ms).")
     p.add_argument("--left-chunks", type=int, default=None, help="Optional bounded left chunks for streaming eval (e.g. 4).")
     p.add_argument("--right-context", type=int, default=0, help="Optional Emformer 80ms right-context lookahead (e.g. 2=160ms).")
@@ -217,9 +196,6 @@ def main() -> None:
         beam_width=args.beam_width,
         lm_alpha=args.lm_alpha,
         lm_beta=args.lm_beta,
-        decode_mode=args.decode_mode,
-        transducer_beam=args.transducer_beam,
-        blank_penalty=args.blank_penalty,
         chunk_size=args.chunk_size,
         left_chunks=args.left_chunks,
         right_context=args.right_context,

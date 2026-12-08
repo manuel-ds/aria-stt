@@ -1,3 +1,3 @@
-"""Aria-STT: a tiny Italian speech-to-text model (FastConformer + InterCTC), built from scratch."""
+"""Aria-STT: Italian speech to text on your device, a 12 MB streaming model built from scratch."""
 
-__version__ = "0.1.0"
+__version__ = "2.0.0"

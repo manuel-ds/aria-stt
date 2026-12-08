@@ -1,8 +1,11 @@
 """Tests for dataset preparation, CTC length filtering, length bucketing, and silence clips."""
 
+import importlib.util
+import os
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from aria_stt.audio import SR
@@ -111,9 +114,13 @@ def test_prepare_and_dataloader_with_silence(tmp_path: Path):
 
 
 def test_annotate_phonemes_with_aria(tmp_path: Path):
-    aria_src = Path("/Users/manueldona/Developer/voice/src")
-    if not (aria_src / "aria" / "phonemes.py").exists():
-        return
+    """Needs Aria's phonemizer: installed, or a checkout of aria-tts whose `src/` is in ARIA_TTS_SRC."""
+    env_src = os.environ.get("ARIA_TTS_SRC")
+    aria_src = Path(env_src) if env_src else None
+    if aria_src is not None and not (aria_src / "aria" / "phonemes.py").exists():
+        pytest.skip(f"ARIA_TTS_SRC={env_src} has no aria/phonemes.py")
+    if aria_src is None and importlib.util.find_spec("aria") is None:
+        pytest.skip("needs Aria's phonemizer (aria-tts): install it or set ARIA_TTS_SRC")
     _make_fake_dataset(tmp_path, n_train=4, n_val=1)
     prepare_dataset(tmp_path, vocab_size=48, tokenizer_mode="bpe")
     n = annotate_phonemes(tmp_path, aria_src=aria_src)

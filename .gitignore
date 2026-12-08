@@ -25,14 +25,10 @@ checkpoints/
 *.tar
 *.tar.gz
 *.zip
+# ...except the eight test recordings the web demo ships with (FLEURS / MInDS-14, CC BY 4.0)
+!web/examples/*.flac
 
 # Materiale didattico e note di sviluppo: tenuti solo in locale, non nella storia git
 lezioni/
-docs/panoramica.md
-docs/report_neon.md
-docs/v1_status.md
-docs/proposta_v2.md
-docs/review_proposta_v2.md
-docs/risposta_review_v2.md
-docs/review_risposta_v2.md
+docs/
 

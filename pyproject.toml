@@ -1,16 +1,43 @@
 [project]
 name = "aria-stt"
-version = "0.1.0"
-description = "A tiny Italian speech-to-text model (FastConformer + InterCTC), built from scratch"
+version = "2.0.0"
+description = "Italian speech to text on your device: a 12 MB streaming model, built from scratch"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = ["speech-to-text", "asr", "italian", "streaming", "onnx", "offline", "dictation"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: Italian",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# What the `aria-stt` command needs: no PyTorch, the network runs in onnxruntime.
 dependencies = [
     "huggingface-hub>=0.30",
-    "numpy>=2.0",
-    "safetensors>=0.5",
+    "numpy>=1.26",
+    "onnxruntime>=1.20",
+    "rich>=13",
+    "sounddevice>=0.5",
     "soundfile>=0.13",
-    "torch>=2.5",
 ]
+
+[project.optional-dependencies]
+# The KenLM 4-gram language models (`--lm light` and `--lm max`); KenLM is compiled on install.
+lm = [
+    "kenlm>=0.2",
+    "pyctcdecode>=0.5",
+]
+
+[project.urls]
+Homepage = "https://github.com/manuel-ds/aria-stt"
+Model = "https://huggingface.co/manueldona/aria-stt"
+Demo = "https://huggingface.co/spaces/manueldona/aria-stt"
 
 [project.scripts]
 aria-stt = "aria_stt.cli:main"
@@ -20,6 +47,16 @@ dev = [
     "pytest>=8",
     "ruff>=0.8",
 ]
+# Training, evaluation and ONNX export (PyTorch)
+train = [
+    "onnx>=1.17",
+    "safetensors>=0.5",
+    "torch>=2.5",
+]
+lm = [
+    "kenlm>=0.2",
+    "pyctcdecode>=0.5",
+]
 notebooks = [
     "ipykernel>=6.29",
     "matplotlib>=3.9",
@@ -27,19 +64,20 @@ notebooks = [
 ]
 data = [
     "datasets>=3.0",
+    "pyarrow<26",  # pyarrow 26 needs NumPy 2, and pyctcdecode 0.5 still needs NumPy < 2
 ]
 bench = [
     "faster-whisper>=1.1",
     "num2words>=0.5.13",
     "vosk==0.3.44",  # last release with a macOS (universal2) wheel
 ]
-web = [
-    "onnx>=1.17",
-    "onnxruntime>=1.20",
-]
 
 [tool.uv]
-default-groups = ["dev", "notebooks"]
+default-groups = ["dev", "train", "lm", "notebooks"]
+
+[tool.uv.sources]
+# Development uses upstream KenLM (the build the release benchmarks were measured with)
+kenlm = { url = "https://github.com/kpu/kenlm/archive/master.zip" }
 
 [build-system]
 requires = ["hatchling"]

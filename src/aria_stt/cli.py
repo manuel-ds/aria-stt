@@ -1,524 +1,732 @@
-"""Clean terminal-native CLI for Aria-STT (live microphone dictation, file transcription, browser demo).
+"""The `aria-stt` command: live dictation, file transcription, models, microphones and the browser demo.
 
-Usage:
-    aria-stt live                      # Live terminal dictation (auto-picks latest ONNX + KenLM)
-    aria-stt live --no-lm              # Live terminal dictation without KenLM (pure 12 MB ONNX)
-    aria-stt live --save notes.txt     # Also append finalized lines to a file
-    aria-stt transcribe audio.wav      # Transcribe one or more audio files
-    aria-stt web                       # Launch the 100%-browser Web Demo
+    aria-stt                          interactive: menus for dictation, files, microphone, model
+    aria-stt live                     dictate with your microphone
+    aria-stt transcribe FILE|DIR…     transcribe audio files (txt, srt, vtt, json)
+    aria-stt models [get NAME…]       see and download the language models
+    aria-stt devices                  list your microphones
+    aria-stt web                      open the browser demo
+
+When the output is not a terminal (a pipe or a file), only the transcribed text goes to stdout, so
+`aria-stt live | tee notes.txt` or `aria-stt transcribe call.wav > call.txt` work as expected.
 """
 
 from __future__ import annotations
 
 import argparse
-import io
-import logging
-import os
-import queue
+import math
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from contextlib import redirect_stderr
+import webbrowser
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-import torch
+from rich.console import Console, Group
+from rich.live import Live
+from rich.markup import escape
+from rich.padding import Padding
+from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
 
-from aria_stt.audio import SR, AdaptiveVAD, LiveAudioConditioner, StreamingLogMel
-from aria_stt.transcribe import _Transcriber
+from aria_stt.hub import (
+    CORE_FILES,
+    LM_PROFILES,
+    OFFLINE_MODEL,
+    SPACE_URL,
+    STREAM_MODEL,
+    ModelStore,
+)
+from aria_stt.terminal import KeyReader
 
-# ANSI palette (clean, minimal, readable on both dark and light macOS terminals)
-_RESET = "\033[0m"
-_BOLD = "\033[1m"
-_DIM = "\033[2m"
-_CYAN = "\033[36m"
-_GREEN = "\033[32m"
-_RED = "\033[31m"
-_CLEAR_LINE = "\r\033[2K"
-
-
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent.parent
-
-
-def _auto_detect_model(explicit_model: Path | None) -> Path:
-    if explicit_model is not None:
-        return explicit_model
-    root = _repo_root()
-    candidates = [
-        root / "runs" / "v2_emformer" / "model_stream_int8.onnx",
-        root / "runs" / "v2_emformer" / "model_int8.onnx",
-        root / "runs" / "v1_final" / "model_int8.onnx",
-        root / "runs" / "v1_final" / "best.safetensors",
-    ]
-    for cand in candidates:
-        if cand.exists():
-            return cand
-    raise FileNotFoundError(
-        "Nessun modello trovato in runs/v2_emformer o runs/v1_final. Passa esplicitamente --model <path>."
-    )
+ACCENT = "#38bdf8"
+AUDIO_EXTS = {
+    ".wav", ".flac", ".mp3", ".ogg", ".opus", ".oga", ".m4a", ".aac", ".mp4",
+    ".webm", ".mkv", ".mov", ".aif", ".aiff", ".wma", ".amr", ".3gp",
+}  # fmt: skip
+LEVEL_BARS = "▁▂▃▄▅▆▇█"
 
 
-def _auto_detect_lm(model_path: Path, explicit_lm: Path | None, no_lm: bool) -> Path | None:
-    if no_lm:
-        return None
-    if explicit_lm is not None:
-        return explicit_lm
-    for cand in (
-        model_path.parent / "lm_4gram.binary",
-        model_path.parent / "lm_4gram_light.binary",
-        model_path.parent / "lm_4gram.arpa",
-    ):
-        if cand.exists():
-            return cand
-    return None
+class CliError(Exception):
+    """A problem to report in one friendly line, without a traceback."""
 
 
-def _load_engine_quiet(
-    model_path: Path,
-    lm_path: Path | None,
-    threads: int,
-    beam_width: int,
-    lm_alpha: float,
-    lm_beta: float,
-) -> _Transcriber:
-    """Initializes ONNX/PyTorch + optional KenLM while silencing noisy C++/pyctcdecode stderr logs."""
-    os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
-    logging.getLogger("pyctcdecode").setLevel(logging.ERROR)
+def _version() -> str:
     try:
-        import onnxruntime as ort
+        from importlib.metadata import version
 
-        ort.set_default_logger_severity(3)
-    except ImportError:
-        pass
-    buf = io.StringIO()
-    with redirect_stderr(buf):
-        return _Transcriber(
-            model_path=model_path,
-            device="cpu",
-            threads=threads,
-            lm_path=lm_path,
-            beam_width=beam_width,
-            lm_alpha=lm_alpha,
-            lm_beta=lm_beta,
+        return version("aria-stt")
+    except Exception:  # noqa: BLE001
+        return "dev"
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = max(0, round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _fmt_ms(sec: float) -> str:
+    return f"{sec * 1000:.0f} ms" if sec < 1 else f"{sec:.1f} s"
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+# ---------------------------------------------------------------------------
+# Shared: model files, language model, loading
+# ---------------------------------------------------------------------------
+
+
+def _lm_choice(requested: str | None, ui: Console) -> str:
+    from aria_stt.ctc import kenlm_available
+    from aria_stt.engine import default_lm
+
+    lm = requested or default_lm()
+    prof = LM_PROFILES.get(lm)
+    if prof is not None and prof.needs_kenlm and not kenlm_available():
+        ui.print(
+            f"  [yellow]The {lm} language model needs KenLM[/], which isn't installed: using 2gram.\n"
+            "  [dim]Install it with: pip install 'aria-stt[lm]'  (or: uv tool install 'aria-stt[lm]')[/]"
         )
+        return "2gram"
+    if prof is None and not Path(lm).exists():
+        raise CliError(f"--lm must be one of {', '.join(LM_PROFILES)} or an existing file, got {lm!r}")
+    return lm
 
 
-def _vu_bar(rms: float, width: int = 14) -> str:
-    level = min(1.0, rms * 10.0)
-    filled = round(level * width)
-    return f"{_GREEN}{'█' * filled}{_DIM}{'░' * (width - filled)}{_RESET}"
-
-
-def _truncate_for_terminal(text: str, reserve: int = 34) -> str:
-    cols = shutil.get_terminal_size((100, 24)).columns
-    max_len = max(20, cols - reserve)
-    if len(text) <= max_len:
-        return text
-    return "…" + text[-(max_len - 1) :]
-
-
-def _print_status_line(rms: float, partial: str, active: bool) -> None:
-    dot = f"{_RED}●{_RESET}" if active else f"{_DIM}○{_RESET}"
-    bar = _vu_bar(rms)
-    label = _truncate_for_terminal(partial) if partial else f"{_DIM}in ascolto…{_RESET}"
-    sys.stdout.write(f"{_CLEAR_LINE}  {dot} {bar}  {_CYAN}{label}{_RESET}")
-    sys.stdout.flush()
-
-
-def _commit_line(text: str, dur_s: float, elapsed_ms: float, save_path: Path | None) -> None:
-    text = text.strip()
-    if not text:
+def _ensure_files(store: ModelStore, names: list[str], ui: Console) -> None:
+    missing = store.missing(names)
+    if not missing:
         return
-    now = datetime.now().strftime("%H:%M:%S")
-    rtfx = dur_s / max(elapsed_ms / 1000.0, 1e-6)
-    sys.stdout.write(
-        f"{_CLEAR_LINE}  {_DIM}[{now}]{_RESET}  {_BOLD}{text}{_RESET}  "
-        f"{_DIM}({dur_s:.1f}s · {elapsed_ms:.0f} ms · {rtfx:.0f}× RT){_RESET}\n"
-    )
-    sys.stdout.flush()
-    if save_path is not None:
-        with save_path.open("a", encoding="utf-8") as f:
-            f.write(f"[{now}] {text}\n")
+    if store.local_dir is not None:
+        raise CliError(f"missing in {store.local_dir}: {', '.join(missing)}")
+    ui.print(f"  [bold]First start[/]: downloading from Hugging Face ([{ACCENT}]{store.repo_id}[/])")
+    for name in missing:
+        try:
+            store.path(name)
+        except Exception as exc:
+            raise CliError(f"couldn't download {name} from {store.repo_id}: {exc}") from exc
+    ui.print("  [dim]Saved in the Hugging Face cache: next starts are instant, even offline.[/]\n")
 
 
-def _run_live_windowed(
-    engine: _Transcriber,
-    audio_q: queue.Queue[np.ndarray],
-    save_path: Path | None,
-    vad_rms: float,
-    pause_sec: float,
-    update_sec: float,
-    max_utt_sec: float,
-    enable_agc: bool = True,
-) -> None:
-    """Sliding-window live loop with adaptive speech-band VAD and 320 ms pre-roll."""
-    cond = LiveAudioConditioner(enable_agc=enable_agc)
-    vad = AdaptiveVAD(min_rms=vad_rms)
-    chunks: list[np.ndarray] = []
-    total_samples = 0
-    spoke = False
-    silence_s = 0.0
-    last_update = 0.0
-    partial_text = ""
+def _needed_files(lm: str, acoustic: str) -> list[str]:
+    prof = LM_PROFILES.get(lm)
+    return [*CORE_FILES, acoustic, *(prof.files if prof else ())]
 
-    def infer_buffer(pcm: np.ndarray) -> tuple[str, float]:
-        t0 = time.perf_counter()
-        if engine.is_onnx:
-            assert engine.ctc_decoder is not None
-            with torch.inference_mode():
-                mel, ml = engine.mel_fn(torch.from_numpy(pcm).unsqueeze(0))
-            ort_logits, ort_lens = engine.ort_sess.run(None, {"mel": mel.numpy(), "mel_lengths": ml.numpy()})
-            text = engine.ctc_decoder.decode_logits(torch.from_numpy(ort_logits), torch.from_numpy(ort_lens))[0]
-        else:
-            assert engine.model is not None and engine.ctc_decoder is not None
-            with torch.inference_mode():
-                mel, ml = engine.mel_fn(torch.from_numpy(pcm).unsqueeze(0))
-                out = engine.model(mel, ml)
-                text = engine.ctc_decoder.decode_logits(out["logits"], out["lengths"])[0]  # type: ignore[arg-type]
-        return text, (time.perf_counter() - t0) * 1000.0
 
-    try:
-        while True:
-            raw_chunk = audio_q.get()
-            hp = cond.highpass(raw_chunk)
-            is_speech, speech_rms = vad.update(hp)
-            chunk = cond.apply_agc(hp, is_speech=is_speech)
-            frame_s = len(chunk) / SR
+def _lm_label(lm: str) -> str:
+    prof = LM_PROFILES.get(lm)
+    if prof is None:
+        return Path(lm).name
+    if lm == "off":
+        return "off"
+    return f"{lm} ({prof.size_mb:.0f} MB)" if prof.size_mb >= 10 else f"{lm} ({prof.size_mb:.1f} MB)"
 
-            if is_speech:
-                spoke = True
-                silence_s = 0.0
-            elif spoke:
-                silence_s += frame_s
 
-            chunks.append(chunk)
-            total_samples += len(chunk)
+def _load(store: ModelStore, lm: str, threads: int, live: bool, ui: Console):
+    from aria_stt.engine import AcousticModel, make_decoder
 
-            if not spoke:
-                # Keep ~320 ms pre-roll so the first consonant is never clipped
-                max_pre = int(SR * 0.32)
-                while total_samples > max_pre and len(chunks) > 1:
-                    total_samples -= len(chunks.pop(0))
-                _print_status_line(speech_rms, "", active=False)
+    with ui.status("  Loading the model…", spinner="dots"):
+        model = AcousticModel(store, threads=threads)
+        if live:
+            _ = model.stream
+        decoder = make_decoder(lm, model.tokens, store, live=live)
+    return model, decoder
+
+
+# ---------------------------------------------------------------------------
+# Live dictation
+# ---------------------------------------------------------------------------
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copies text with the system tool (pbcopy, wl-copy, xclip, xsel, clip). False if none is available."""
+    candidates: list[tuple[list[str], str]] = [
+        (["pbcopy"], "utf-8"),
+        (["wl-copy"], "utf-8"),
+        (["xclip", "-selection", "clipboard"], "utf-8"),
+        (["xsel", "--clipboard", "--input"], "utf-8"),
+        (["clip"], "utf-16-le"),
+    ]
+    for cmd, enc in candidates:
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(enc), check=True, timeout=5)
+                return True
+            except (OSError, subprocess.SubprocessError):
                 continue
-
-            utt_s = total_samples / SR
-            now = time.perf_counter()
-            if silence_s >= pause_sec or utt_s >= max_utt_sec:
-                pcm = np.concatenate(chunks)
-                text, ms = infer_buffer(pcm)
-                _commit_line(text, utt_s, ms, save_path)
-                chunks.clear()
-                total_samples = 0
-                spoke = False
-                silence_s = 0.0
-                partial_text = ""
-                _print_status_line(speech_rms, "", active=False)
-            elif now - last_update >= update_sec and utt_s >= 0.35:
-                last_update = now
-                pcm = np.concatenate(chunks)
-                partial_text, _ = infer_buffer(pcm)
-                _print_status_line(speech_rms, partial_text, active=True)
-            else:
-                _print_status_line(speech_rms, partial_text, active=True)
-    except KeyboardInterrupt:
-        if spoke and total_samples >= int(SR * 0.25):
-            pcm = np.concatenate(chunks)
-            text, ms = infer_buffer(pcm)
-            _commit_line(text, total_samples / SR, ms, save_path)
-        sys.stdout.write(f"{_CLEAR_LINE}\n  {_DIM}Sessione terminata.{_RESET}\n")
-        sys.stdout.flush()
+    return False
 
 
-def _run_live_streaming_onnx(
-    engine: _Transcriber,
-    audio_q: queue.Queue[np.ndarray],
-    save_path: Path | None,
-    vad_rms: float,
-    pause_sec: float,
-    max_utt_sec: float = 20.0,
-    enable_agc: bool = True,
-    pre_roll_sec: float = 0.32,
-) -> None:
-    """True O(1) Emformer chunk-by-chunk live streaming loop for v2 (`model_stream_int8.onnx`).
-
-    Applies stateful 70 Hz HPF + speech-gated soft AGC + adaptive speech-band VAD + 320 ms pre-roll
-    so opening consonants are never clipped on voice onset.
-    """
-    inputs = engine.ort_sess.get_inputs()
-    cache_keys = [inp.name for inp in inputs[1:]]
-    win_mel = int(inputs[0].shape[1])
-    right_ctx = 2 if win_mel >= 64 else 0
-    step_mel = max(8, win_mel - 8 * right_ctx)
-
-    def init_caches() -> dict[str, np.ndarray]:
-        c: dict[str, np.ndarray] = {}
-        for inp in inputs[1:]:
-            shape = [int(d) if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
-            dtype = np.int64 if "int64" in inp.type else np.float32
-            c[inp.name] = np.zeros(shape, dtype=dtype)
-        return c
-
-    # Untimed 1-step warm-up so the very first spoken sentence avoids cold ONNX kernel init
-    warm_mel = np.zeros((1, win_mel, engine.mel_fn.n_mels), dtype=np.float32)
-    engine.ort_sess.run(None, {"mel_chunk": warm_mel, **init_caches()})
-
-    cond = LiveAudioConditioner(enable_agc=enable_agc)
-    vad = AdaptiveVAD(min_rms=vad_rms)
-    stream_mel = StreamingLogMel(engine.mel_fn)
-    mel_ring = np.zeros((0, engine.mel_fn.n_mels), dtype=np.float32)
-    caches = init_caches()
-    pre_roll: list[np.ndarray] = []
-    pre_roll_samples = 0
-    max_pre_samples = int(SR * pre_roll_sec)
-    utt_logits: list[np.ndarray] = []
-    utt_infer_ms = 0.0
-    utt_sec = 0.0
-    spoke = False
-    silence_s = 0.0
-    partial_text = ""
-
-    def reset_utt() -> None:
-        nonlocal mel_ring, caches, utt_logits, utt_infer_ms, utt_sec, spoke, silence_s, partial_text
-        nonlocal pre_roll, pre_roll_samples
-        stream_mel.reset()
-        mel_ring = np.zeros((0, engine.mel_fn.n_mels), dtype=np.float32)
-        caches = init_caches()
-        pre_roll = []
-        pre_roll_samples = 0
-        utt_logits = []
-        utt_infer_ms = 0.0
-        utt_sec = 0.0
-        spoke = False
-        silence_s = 0.0
-        partial_text = ""
-
-    def step_available(flush: bool = False) -> None:
-        nonlocal mel_ring, caches, utt_infer_ms, partial_text
-        if flush:
-            tail = stream_mel.flush()[0].numpy()
-            if tail.shape[0] > 0:
-                mel_ring = np.concatenate([mel_ring, tail], axis=0)
-            if mel_ring.shape[0] > 0:
-                n_steps = max(1, (mel_ring.shape[0] + step_mel - 1) // step_mel)
-                need = (n_steps - 1) * step_mel + win_mel
-                if mel_ring.shape[0] < need:
-                    pad = np.zeros((need - mel_ring.shape[0], mel_ring.shape[1]), dtype=np.float32)
-                    mel_ring = np.concatenate([mel_ring, pad], axis=0)
-
-        ran = False
-        while mel_ring.shape[0] >= win_mel:
-            chunk_mel = mel_ring[:win_mel][None, :, :]
-            mel_ring = mel_ring[step_mel:]
-            t0 = time.perf_counter()
-            outs = engine.ort_sess.run(None, {"mel_chunk": chunk_mel, **caches})
-            utt_infer_ms += (time.perf_counter() - t0) * 1000.0
-            utt_logits.append(outs[0])
-            caches = dict(zip(cache_keys, outs[1:]))
-            ran = True
-            if flush and mel_ring.shape[0] < win_mel:
-                break
-
-        if ran and utt_logits:
-            assert engine.ctc_decoder is not None
-            full = torch.from_numpy(np.concatenate(utt_logits, axis=1))
-            lens = torch.tensor([full.shape[1]], dtype=torch.long)
-            partial_text = engine.ctc_decoder.decode_logits(full, lens)[0]
-
-    def push_audio(pcm: np.ndarray) -> None:
-        nonlocal mel_ring, utt_sec
-        if pcm.size == 0:
-            return
-        utt_sec += len(pcm) / SR
-        new_mels = stream_mel.push(pcm)[0].numpy()
-        if new_mels.shape[0] > 0:
-            mel_ring = np.concatenate([mel_ring, new_mels], axis=0)
-
-    try:
-        while True:
-            raw_chunk = audio_q.get()
-            hp = cond.highpass(raw_chunk)
-            is_speech, speech_rms = vad.update(hp)
-            chunk = cond.apply_agc(hp, is_speech=is_speech)
-            frame_s = len(chunk) / SR
-
-            if not spoke:
-                if is_speech:
-                    spoke = True
-                    silence_s = 0.0
-                    # Flush 320 ms pre-roll into StreamingLogMel before the onset chunk
-                    if pre_roll:
-                        push_audio(np.concatenate(pre_roll))
-                        pre_roll.clear()
-                        pre_roll_samples = 0
-                else:
-                    pre_roll.append(chunk)
-                    pre_roll_samples += len(chunk)
-                    while pre_roll_samples > max_pre_samples and len(pre_roll) > 1:
-                        pre_roll_samples -= len(pre_roll.pop(0))
-                    _print_status_line(speech_rms, "", active=False)
-                    continue
-            else:
-                if is_speech:
-                    silence_s = 0.0
-                else:
-                    silence_s += frame_s
-
-            push_audio(chunk)
-            step_available(flush=False)
-
-            if silence_s >= pause_sec or utt_sec >= max_utt_sec:
-                step_available(flush=True)
-                _commit_line(partial_text, utt_sec, utt_infer_ms, save_path)
-                reset_utt()
-                _print_status_line(speech_rms, "", active=False)
-            else:
-                _print_status_line(speech_rms, partial_text, active=True)
-    except KeyboardInterrupt:
-        if spoke:
-            step_available(flush=True)
-            _commit_line(partial_text, utt_sec, utt_infer_ms, save_path)
-        sys.stdout.write(f"{_CLEAR_LINE}\n  {_DIM}Sessione terminata.{_RESET}\n")
-        sys.stdout.flush()
+def _two_columns(left: Text, right: Text) -> Padding:
+    """`left  right` where `right` wraps under itself instead of under `left`."""
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(no_wrap=True)
+    grid.add_column()
+    grid.add_row(left, right)
+    return Padding(grid, (0, 0, 0, 2))
 
 
-def _cmd_live(args: argparse.Namespace) -> None:
-    try:
-        import sounddevice as sd
-    except ImportError as exc:
-        raise SystemExit(
-            "Manca `sounddevice` per catturare il microfono nel terminale. Installa con:\n"
-            "  uv pip install sounddevice"
-        ) from exc
+def _level_bars(levels: deque[float], speaking: bool) -> Text:
+    out = Text()
+    for lv in levels:
+        db = 20.0 * math.log10(lv + 1e-6)
+        idx = min(len(LEVEL_BARS) - 1, max(0, round((db + 62.0) / 50.0 * (len(LEVEL_BARS) - 1))))
+        out.append(LEVEL_BARS[idx], style="green" if speaking else "dim")
+    return out
 
-    model_path = _auto_detect_model(args.model)
-    lm_path = _auto_detect_lm(model_path, args.lm, args.no_lm)
-    engine = _load_engine_quiet(
-        model_path=model_path,
-        lm_path=lm_path,
-        threads=args.threads,
-        beam_width=args.beam_width,
-        lm_alpha=args.lm_alpha,
-        lm_beta=args.lm_beta,
-    )
 
-    size_mb = model_path.stat().st_size / 1e6
-    lm_label = f"KenLM ({lm_path.name})" if lm_path else "Greedy (no LM)"
-    mode_label = "Emformer O(1) Streaming" if engine.is_stream_onnx else "Finestra + VAD"
+class _LiveView:
+    """What's drawn at the bottom of the terminal while dictating: the open line and a status bar."""
 
-    print()
-    print(f"  {_BOLD}Aria-STT Live{_RESET}  ·  {_CYAN}{model_path.parent.name}/{model_path.name}{_RESET} ({size_mb:.1f} MB)")
-    print(f"  {_DIM}Decoder: {lm_label}  ·  Modalità: {mode_label}  ·  Ctrl+C per uscire{_RESET}")
-    if args.save:
-        print(f"  {_DIM}Salvataggio attivo: {args.save}{_RESET}")
-    print()
+    def __init__(self) -> None:
+        self.levels: deque[float] = deque([0.0] * 6, maxlen=6)
+        self.partial = ""
+        self.speaking = False
+        self.paused = False
+        self.lines: list[str] = []
+        self.started = time.monotonic()
+        self.flash: tuple[str, float] | None = None
+        self.mic = ""
+        self.hint = "space pause · c copy · q quit"
 
-    audio_q: queue.Queue[np.ndarray] = queue.Queue()
+    def words(self) -> int:
+        return sum(len(t.split()) for t in self.lines)
 
-    def callback(indata: np.ndarray, frames: int, time_info, status) -> None:
-        audio_q.put(indata[:, 0].copy())
-
-    with sd.InputStream(
-        samplerate=SR,
-        channels=1,
-        dtype="float32",
-        blocksize=int(SR * 0.08),  # 80 ms chunks
-        device=args.device,
-        callback=callback,
-    ):
-        if engine.is_stream_onnx:
-            _run_live_streaming_onnx(
-                engine=engine,
-                audio_q=audio_q,
-                save_path=args.save,
-                vad_rms=args.vad_rms,
-                pause_sec=args.pause_sec,
-                max_utt_sec=args.max_utt_sec,
-                enable_agc=not args.no_agc,
-            )
+    def render(self) -> Group:
+        if self.paused:
+            top = Text("  ❚❚ paused — press space to go on", style="yellow")
+        elif self.partial:
+            top = _two_columns(Text("●", style="red"), Text(self.partial + "…", style="italic"))
         else:
-            _run_live_windowed(
-                engine=engine,
-                audio_q=audio_q,
-                save_path=args.save,
-                vad_rms=args.vad_rms,
-                pause_sec=args.pause_sec,
-                update_sec=args.update_sec,
-                max_utt_sec=args.max_utt_sec,
-                enable_agc=not args.no_agc,
+            top = Text("  ○ listening…", style="dim")
+        state = "paused" if self.paused else ("hearing you" if self.speaking else "listening")
+        left = Text("  ")
+        left.append_text(_level_bars(self.levels, self.speaking and not self.paused))
+        left.append(f"  {state} · {_plural(len(self.lines), 'line')} · {_plural(self.words(), 'word')}", style="dim")
+        left.append(f" · {_fmt_dur(time.monotonic() - self.started)}", style="dim")
+        if self.mic:
+            left.append(f" · {self.mic}", style="dim")
+        if self.flash and time.monotonic() < self.flash[1]:
+            left.append(f"   {self.flash[0]}", style=f"bold {ACCENT}")
+        right = Text(self.hint + "  ", style="dim")
+        bar = Table.grid(expand=True)
+        bar.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        bar.add_column(justify="right", no_wrap=True)
+        bar.add_row(left, right)
+        return Group(top, Rule(style="dim"), bar)
+
+
+def _open_microphone(spec: str | None, ui: Console):
+    """`--device` (index or part of the name), else the one chosen in `aria-stt`, else the system default."""
+    try:
+        from aria_stt.microphone import Microphone, find_input, list_inputs
+    except OSError as exc:  # PortAudio missing (Linux)
+        raise CliError(f"can't use the microphone: {exc}. On Linux install PortAudio (e.g. apt install libportaudio2)")
+    from aria_stt.settings import Settings
+
+    devices = list_inputs()
+    if not devices:
+        raise CliError("no microphone found")
+    if spec is not None:
+        device = find_input(spec, devices)
+        if device is None:
+            raise CliError(f"no microphone matches {spec!r}: see the list with `aria-stt devices`")
+    else:
+        remembered = Settings.load().microphone
+        device = find_input(remembered, devices) if remembered else None
+        if remembered and device is None:
+            ui.print(f"  [dim]{escape(remembered)} is not connected: using the system default[/]")
+    try:
+        return Microphone(device).start()
+    except Exception as exc:
+        raise CliError(f"can't open the microphone ({exc}); check the system microphone permission") from exc
+
+
+def run_dictation(
+    ui: Console, rec, mic, keys, save: Path | None = None, hint: str | None = None
+) -> _LiveView:
+    """Dictation in the terminal: committed lines scroll up, the open line and a status bar stay at the bottom.
+
+    Keys: space pauses, c copies, q/Esc ends. Follows the microphone when it changes or disappears.
+    Returns the view (its `lines` are the text); Ctrl+C ends it too.
+    """
+    view = _LiveView()
+    view.mic = mic.name
+    view.hint = hint or view.hint
+    checked = time.monotonic()
+
+    def commit(text: str, live: Live | _PrintOnly) -> None:
+        text = text.strip()
+        if not text:
+            return
+        view.lines.append(text)
+        if save is not None:
+            with save.open("a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        live.console.print(_two_columns(Text(datetime.now().strftime("%H:%M:%S"), style="dim"), Text(text)))
+
+    def follow_microphone(live: Live) -> None:
+        nonlocal checked
+        now = time.monotonic()
+        if now - checked < 1.0:
+            return
+        checked = now
+        if not mic.changed():
+            return
+        commit(rec.finish(), live)
+        name = mic.reopen()
+        if name != view.mic:
+            view.mic = name
+            view.flash = ("microphone changed", time.monotonic() + 3.0)
+            note = Text(f"── microphone: {name} ──", style="dim italic")
+            live.console.print(_two_columns(Text(datetime.now().strftime("%H:%M:%S"), style="dim"), note))
+
+    try:
+        with Live(view.render(), console=ui, refresh_per_second=15, transient=True) as live:
+            while True:
+                key = keys.read(0)
+                if key in ("q", "Q", "esc"):
+                    break
+                if key == " ":
+                    view.paused = not view.paused
+                    if view.paused:
+                        commit(rec.finish(), live)
+                        view.partial, view.speaking = "", False
+                elif key in ("c", "C"):
+                    ok = copy_to_clipboard("\n".join(view.lines))
+                    view.flash = ("copied" if ok else "no clipboard tool found", time.monotonic() + 1.5)
+                follow_microphone(live)
+                chunk = mic.read(0.05)
+                if chunk is None or view.paused:
+                    live.update(view.render())
+                    continue
+                upd = rec.feed(chunk)
+                view.levels.append(upd.level)
+                view.speaking, view.partial = upd.speaking, upd.partial
+                if upd.committed:
+                    commit(upd.committed, live)
+                live.update(view.render())
+            commit(rec.finish(), live)
+    except KeyboardInterrupt:
+        commit(rec.finish(), _PrintOnly(ui))
+    return view
+
+
+def dictation_summary(ui: Console, view: _LiveView, copy: bool = True) -> None:
+    if not view.lines:
+        ui.print("  [dim]No speech heard.[/]")
+        return
+    copied = copy and copy_to_clipboard("\n".join(view.lines))
+    took = _fmt_dur(time.monotonic() - view.started)
+    summary = f"  [green]✓[/] {_plural(len(view.lines), 'line')} · {_plural(view.words(), 'word')} · {took}"
+    ui.print(summary + (" · copied to the clipboard" if copied else ""))
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    plain = args.plain or not sys.stdout.isatty()
+    ui = Console(stderr=plain, highlight=False)
+    if args.save is not None and not args.save.parent.is_dir():
+        raise CliError(f"can't save to {args.save}: the folder {args.save.parent} doesn't exist")
+    store = ModelStore(args.model_dir)
+    lm = _lm_choice(args.lm, ui)
+    _ensure_files(store, _needed_files(lm, STREAM_MODEL), ui)
+    model, decoder = _load(store, lm, args.threads, live=True, ui=ui)
+
+    from aria_stt.engine import LiveRecognizer
+
+    rec = LiveRecognizer(model, decoder, pause_sec=args.pause_sec, max_utt_sec=args.max_utt_sec, agc=not args.no_agc)
+    mic = _open_microphone(args.device, ui)
+    ui.print(
+        f"\n  [bold {ACCENT}]Aria-STT live[/] · {escape(mic.name)} · language model: {_lm_label(lm)}"
+        + ("" if plain else "\n")
+    )
+    try:
+        if plain:  # a pipe or a file: only the text, one line per utterance
+            name = mic.name
+            while True:
+                chunk = mic.read(0.1)
+                if chunk is not None:
+                    upd = rec.feed(chunk)
+                    if upd.committed and upd.committed.strip():
+                        text = upd.committed.strip()
+                        print(text, flush=True)
+                        if args.save is not None:
+                            with args.save.open("a", encoding="utf-8") as f:
+                                f.write(text + "\n")
+                if mic.changed():
+                    name = mic.reopen()
+                    ui.print(f"  [dim]microphone: {escape(name)}[/]")
+        with KeyReader() as keys:
+            view = run_dictation(ui, rec, mic, keys, save=args.save)
+    except KeyboardInterrupt:
+        if plain:
+            return 0
+        raise
+    finally:
+        mic.stop()
+
+    dictation_summary(ui, view, copy=not args.no_copy)
+    if args.save is not None and view.lines:
+        ui.print(f"    [dim]saved to {escape(str(args.save))}[/]")
+    ui.print()
+    return 0
+
+
+class _PrintOnly:
+    """Stand-in for `Live` after Ctrl+C: committed lines are printed directly."""
+
+    def __init__(self, console: Console) -> None:
+        self.console = console
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+
+def _expand_inputs(inputs: list[Path]) -> list[Path]:
+    files: list[Path] = []
+    for p in inputs:
+        if p.is_dir():
+            files.extend(sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXTS))
+        elif p.is_file():
+            files.append(p)
+        else:
+            raise CliError(f"no such file or folder: {p}")
+    return files
+
+
+def transcribe_with_progress(wav, name: str, model, decoder, ui: Console, show: bool = True):
+    """Segments of `wav`; files longer than 30 s get a progress bar (removed when done)."""
+    from aria_stt.engine import SR, transcribe_audio
+
+    dur = len(wav) / SR
+    if not show or dur <= 30:
+        return transcribe_audio(wav, model, decoder)
+    with Progress(
+        TextColumn(f"  {escape(name)}"),
+        TextColumn(f"[dim]{_fmt_dur(dur)}[/]"),
+        BarColumn(bar_width=28, complete_style=ACCENT),
+        TextColumn("{task.percentage:>3.0f}%"),
+        TimeRemainingColumn(),
+        console=ui,
+        transient=True,
+    ) as bar:
+        task = bar.add_task("", total=dur)
+        return transcribe_audio(wav, model, decoder, progress=lambda s: bar.update(task, completed=s))
+
+
+def print_transcript(ui: Console, name: str, dur: float, took: float, text: str) -> None:
+    speed = f"{dur / max(took, 1e-6):.0f}× real time"
+    ui.print(f"\n  [bold]{escape(name)}[/] [dim]· {_fmt_dur(dur)} · {_fmt_ms(took)} ({speed})[/]\n")
+    if text:
+        for line in text.split("\n"):
+            ui.print(Padding(Text(line), (0, 0, 0, 2)))
+    else:
+        ui.print("  [dim](no speech)[/]")
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    from aria_stt.dsp import AudioLoadError, load_audio
+    from aria_stt.engine import SR
+    from aria_stt.formats import WRITERS, to_json
+
+    plain = args.plain or not sys.stdout.isatty()
+    ui = Console(stderr=plain, highlight=False)
+    files = _expand_inputs(args.inputs)
+    if not files:
+        raise CliError("no audio files found")
+    formats = [f for f in ("txt", "srt", "vtt", "json") if getattr(args, f)]
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    store = ModelStore(args.model_dir)
+    lm = _lm_choice(args.lm, ui)
+    _ensure_files(store, _needed_files(lm, OFFLINE_MODEL), ui)
+    model, decoder = _load(store, lm, args.threads, live=False, ui=ui)
+
+    failures = 0
+    for idx, path in enumerate(files):
+        try:
+            wav = load_audio(path)
+        except AudioLoadError as exc:
+            ui.print(f"  [red]✗[/] {escape(str(exc))}")
+            failures += 1
+            continue
+        dur = len(wav) / SR
+        t0 = time.perf_counter()
+        segments = transcribe_with_progress(wav, path.name, model, decoder, ui, show=not plain)
+        took = time.perf_counter() - t0
+        speed = f"{dur / max(took, 1e-6):.0f}× real time"
+        text = "\n".join(s.text for s in segments)
+
+        if formats:
+            out_base = (args.out_dir or path.parent) / path.stem
+            written = []
+            for fmt in formats:
+                out = out_base.with_suffix(f".{fmt}")
+                if fmt == "json":
+                    out.write_text(to_json(segments, file=path.name, duration=round(dur, 2), language_model=lm), "utf-8")
+                else:
+                    out.write_text(WRITERS[fmt](segments), encoding="utf-8")
+                written.append(out.name)
+            ui.print(
+                f"  [green]✓[/] {escape(path.name)} [dim]· {_fmt_dur(dur)} · {_fmt_ms(took)} ({speed})[/]"
+                f"  → {', '.join(written)}"
             )
+        elif plain:
+            if len(files) > 1:
+                print(f"{'' if idx == 0 else chr(10)}# {path.name}")
+            print(text or "", flush=True)
+        else:
+            print_transcript(ui, path.name, dur, took, text)
+    if not plain and not formats:
+        ui.print()
+    return 1 if failures else 0
 
 
-def _cmd_transcribe(args: argparse.Namespace) -> None:
-    model_path = _auto_detect_model(args.model)
-    lm_path = _auto_detect_lm(model_path, args.lm, args.no_lm)
-    engine = _load_engine_quiet(
-        model_path=model_path,
-        lm_path=lm_path,
-        threads=args.threads,
-        beam_width=args.beam_width,
-        lm_alpha=args.lm_alpha,
-        lm_beta=args.lm_beta,
+# ---------------------------------------------------------------------------
+# Models, devices, web
+# ---------------------------------------------------------------------------
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    from aria_stt.ctc import kenlm_available
+    from aria_stt.engine import default_lm
+
+    ui = Console(highlight=False)
+    store = ModelStore(args.model_dir)
+
+    if args.action == "get":
+        names = args.names or ["light"]
+        wanted: list[str] = [*CORE_FILES, STREAM_MODEL, OFFLINE_MODEL]
+        for n in names:
+            if n == "all":
+                wanted += [f for p in LM_PROFILES.values() for f in p.files]
+            elif n in LM_PROFILES:
+                wanted += list(LM_PROFILES[n].files)
+            else:
+                raise CliError(f"unknown model {n!r}: choose from {', '.join(LM_PROFILES)} or all")
+        wanted = list(dict.fromkeys(wanted))
+        if not store.missing(wanted):
+            ui.print("  [green]✓[/] already downloaded")
+            return 0
+        _ensure_files(store, wanted, ui)
+        ui.print("  [green]✓[/] done")
+        return 0
+
+    def mark(names: tuple[str, ...] | list[str]) -> Text:
+        return Text("✓ ready", style="green") if not store.missing(list(names)) else Text("not downloaded", style="dim")
+
+    ui.print(f"\n  [bold {ACCENT}]Aria-STT models[/] [dim]· from {escape(store.source)}[/]\n")
+    ac = Table(box=None, padding=(0, 2), pad_edge=False, header_style="bold")
+    ac.add_column("Acoustic model")
+    ac.add_column("used for")
+    ac.add_column("size", justify="right")
+    ac.add_column("")
+    ac.add_row(STREAM_MODEL, "live dictation", "12.1 MB", mark([STREAM_MODEL]))
+    ac.add_row(OFFLINE_MODEL, "files", "12.3 MB", mark([OFFLINE_MODEL]))
+    ui.print(Padding(ac, (0, 0, 0, 2)))
+    ui.print()
+
+    default = default_lm()
+    lmt = Table(box=None, padding=(0, 2), pad_edge=False, header_style="bold")
+    lmt.add_column("Language model (--lm)")
+    lmt.add_column("size", justify="right")
+    lmt.add_column("word errors, FLEURS")
+    lmt.add_column("")
+    for name, p in LM_PROFILES.items():
+        label = Text(name)
+        if name == default:
+            label.append("  default", style=ACCENT)
+        size = "–" if p.size_mb == 0 else (f"{p.size_mb:.1f} MB" if p.size_mb < 10 else f"{p.size_mb:.0f} MB")
+        errs = f"{p.fleurs_files:4.1f}% files" + (f" · {p.fleurs_live:4.1f}% live" if p.fleurs_live else "")
+        if name == "off":
+            status = Text("built in", style="dim")
+        elif p.needs_kenlm and not kenlm_available():
+            status = Text("needs aria-stt[lm]", style="yellow")
+        elif store.missing(list(p.files)):
+            status = Text(f"get it: aria-stt models get {name}", style="dim")
+        else:
+            status = mark(list(p.files))
+        lmt.add_row(label, size, errs, status)
+    ui.print(Padding(lmt, (0, 0, 0, 2)))
+    ui.print(
+        "\n  [dim]Word errors: % of words wrong on FLEURS (703 read sentences), lower is better.\n"
+        "  The language model only helps choose the words: the 12 MB network that listens is the same.[/]\n"
     )
-    for f in args.files:
-        text, dur, elapsed = engine.transcribe(f)
-        rtfx = dur / max(elapsed, 1e-9)
-        print(f"{_DIM}{f.name} ({dur:.2f}s · {elapsed * 1000:.0f} ms · {rtfx:.0f}× RT){_RESET}")
-        print(f"  {_BOLD}{text}{_RESET}")
+    return 0
 
 
-def _cmd_web(args: argparse.Namespace) -> None:
-    model_path = _auto_detect_model(args.model)
-    serve_script = _repo_root() / "scripts" / "serve_demo.py"
-    subprocess.run(
-        [sys.executable, str(serve_script), "--model-dir", str(model_path.parent), "--port", str(args.port)],
-        check=True,
+def _device_hint(devices: list) -> str:
+    """A short word that picks exactly one non-default microphone (falls back to its index)."""
+    names = [d.name.lower() for d in devices]
+    for d in devices:
+        if d.is_default:
+            continue
+        for word in d.name.lower().split():
+            if len(word) >= 3 and sum(word in n for n in names) == 1:
+                return word
+        return str(d.index)
+    return str(devices[0].index)
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    try:
+        from aria_stt.microphone import list_inputs
+    except OSError as exc:
+        raise CliError(f"can't use the microphone: {exc}") from exc
+    from aria_stt.settings import Settings
+
+    ui = Console(highlight=False)
+    devices = list_inputs()
+    if not devices:
+        raise CliError("no microphones found")
+    chosen = Settings.load().microphone
+    ui.print(f"\n  [bold {ACCENT}]Microphones[/]\n")
+    for d in devices:
+        dot = "[green]●[/]" if d.is_default else " "
+        notes = [n for n, on in (("system default", d.is_default), ("your choice", d.name == chosen)) if on]
+        tail = f"  [dim]({', '.join(notes)})[/]" if notes else ""
+        ui.print(f"  {dot} {d.index:>2}  {escape(d.name)}{tail}")
+    ui.print(f"\n  [dim]Use one with: aria-stt live --device {escape(_device_hint(devices))}[/]")
+    ui.print("  [dim]or choose it once: aria-stt → Microphone[/]\n")
+    return 0
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    ui = Console(highlight=False)
+    root = Path(__file__).resolve().parents[2]
+    server = root / "scripts" / "serve_demo.py"
+    store = ModelStore(args.model_dir)
+    if not server.exists() or store.local_dir is None:
+        ui.print(f"  Opening the browser demo: [link={SPACE_URL}]{SPACE_URL}[/]")
+        webbrowser.open(SPACE_URL)
+        return 0
+    url = f"http://127.0.0.1:{args.port}"
+    ui.print(f"\n  [bold {ACCENT}]Aria-STT web demo[/] · {url}  [dim](Ctrl+C to stop)[/]\n")
+    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    try:
+        subprocess.run(
+            [sys.executable, str(server), "--model-dir", str(store.local_dir), "--port", str(args.port)], check=False
+        )
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def _welcome() -> None:
+    ui = Console(highlight=False)
+    ui.print(f"\n  [bold {ACCENT}]Aria-STT[/] · Italian speech to text, on your device  [dim]v{_version()}[/]")
+    ui.print("  [dim]12 MB model · your voice never leaves your computer[/]\n")
+    rows = [
+        ("aria-stt", "interactive mode (in a terminal)"),
+        ("aria-stt live", "dictate with your microphone"),
+        ("aria-stt transcribe FILE…", "transcribe audio files (txt, srt, vtt, json)"),
+        ("aria-stt models", "see and download the language models"),
+        ("aria-stt devices", "list your microphones"),
+        ("aria-stt web", "open the browser demo"),
+    ]
+    for cmd, what in rows:
+        ui.print(f"  [bold]{cmd:<28}[/]{what}")
+    ui.print("\n  [dim]Add --help to any command for its options.[/]\n")
+
+
+def _add_model_args(p: argparse.ArgumentParser, threads: int) -> None:
+    p.add_argument(
+        "--lm",
+        default=None,
+        metavar="NAME",
+        help="language model: off, 2gram, light, max, or a file (default: light with aria-stt[lm], else 2gram)",
     )
+    p.add_argument("--model-dir", type=Path, default=None, help="use model files from this folder")
+    p.add_argument("--threads", type=int, default=threads, help=f"CPU threads (default: {threads})")
+    p.add_argument("--plain", action="store_true", help="print only the text, no colors (automatic in pipes)")
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(prog="aria-stt", description="Aria-STT Italian Speech-to-Text CLI")
-    sub = p.add_subparsers(dest="cmd", required=True)
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="aria-stt", description="Italian speech to text, on your device.")
+    p.add_argument("--version", action="version", version=f"aria-stt {_version()}")
+    sub = p.add_subparsers(dest="cmd")
 
-    p_live = sub.add_parser("live", help="Live terminal dictation from your microphone (no browser)")
-    p_live.add_argument("--model", type=Path, default=None, help="Path to .onnx or .safetensors (auto-detected)")
-    p_live.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA (auto-detected)")
-    p_live.add_argument("--no-lm", action="store_true", help="Disable KenLM (greedy decode only)")
-    p_live.add_argument("--beam-width", type=int, default=32)
-    p_live.add_argument("--lm-alpha", type=float, default=0.35)
-    p_live.add_argument("--lm-beta", type=float, default=1.0)
-    p_live.add_argument("--threads", type=int, default=2)
-    p_live.add_argument("--device", type=int, default=None, help="Input audio device index")
-    p_live.add_argument("--vad-rms", type=float, default=0.006, help="Minimum speech-band VAD energy floor")
-    p_live.add_argument("--no-agc", action="store_true", help="Disable soft speech-gated microphone gain leveling")
-    p_live.add_argument("--pause-sec", type=float, default=0.85, help="Silence seconds to commit a sentence")
-    p_live.add_argument("--update-sec", type=float, default=0.35, help="Live refresh interval (windowed mode)")
-    p_live.add_argument("--max-utt-sec", type=float, default=20.0, help="Max utterance length before auto-commit")
-    p_live.add_argument("--save", type=Path, default=None, help="Append finalized transcript lines to this file")
-    p_live.set_defaults(func=_cmd_live)
+    live = sub.add_parser("live", help="dictate with your microphone")
+    _add_model_args(live, threads=2)
+    live.add_argument(
+        "--device", default=None, help="microphone: index or part of its name (default: the one chosen in `aria-stt`)"
+    )
+    live.add_argument("--save", type=Path, default=None, metavar="FILE", help="also append each line to FILE")
+    live.add_argument("--no-copy", action="store_true", help="don't copy the text to the clipboard on exit")
+    live.add_argument("--pause-sec", type=float, default=0.85, help="silence that ends a line (default: 0.85)")
+    live.add_argument("--max-utt-sec", type=float, default=20.0, help=argparse.SUPPRESS)
+    live.add_argument("--no-agc", action="store_true", help="don't level the microphone volume")
+    live.set_defaults(func=cmd_live)
 
-    p_tr = sub.add_parser("transcribe", help="Transcribe one or more local audio files")
-    p_tr.add_argument("files", type=Path, nargs="+")
-    p_tr.add_argument("--model", type=Path, default=None, help="Path to .onnx or .safetensors (auto-detected)")
-    p_tr.add_argument("--lm", type=Path, default=None, help="Optional KenLM binary/ARPA (auto-detected)")
-    p_tr.add_argument("--no-lm", action="store_true", help="Disable KenLM (greedy decode only)")
-    p_tr.add_argument("--beam-width", type=int, default=32)
-    p_tr.add_argument("--lm-alpha", type=float, default=0.35)
-    p_tr.add_argument("--lm-beta", type=float, default=1.0)
-    p_tr.add_argument("--threads", type=int, default=1)
-    p_tr.set_defaults(func=_cmd_transcribe)
+    tr = sub.add_parser("transcribe", help="transcribe audio files or folders")
+    tr.add_argument("inputs", type=Path, nargs="+", metavar="FILE|DIR")
+    _add_model_args(tr, threads=2)
+    for fmt, what in (("txt", "plain text"), ("srt", "SRT subtitles"), ("vtt", "WebVTT subtitles"), ("json", "JSON")):
+        tr.add_argument(f"--{fmt}", action="store_true", help=f"write {what} next to each file")
+    tr.add_argument("--out-dir", type=Path, default=None, metavar="DIR", help="write the files here instead")
+    tr.set_defaults(func=cmd_transcribe)
 
-    p_web = sub.add_parser("web", help="Start the browser-only Web Demo")
-    p_web.add_argument("--model", type=Path, default=None)
-    p_web.add_argument("--port", type=int, default=8765)
-    p_web.set_defaults(func=_cmd_web)
+    mo = sub.add_parser("models", help="see and download the language models")
+    mo.add_argument("action", nargs="?", choices=["list", "get"], default="list")
+    mo.add_argument("names", nargs="*", help="with get: off, 2gram, light, max or all (default: light)")
+    mo.add_argument("--model-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    mo.set_defaults(func=cmd_models)
 
-    args = p.parse_args()
-    args.func(args)
+    de = sub.add_parser("devices", help="list your microphones")
+    de.set_defaults(func=cmd_devices)
+
+    app = sub.add_parser("app", help="the interactive mode (what `aria-stt` alone opens)")
+    app.add_argument("--model-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    app.set_defaults(func=cmd_app)
+
+    web = sub.add_parser("web", help="open the browser demo")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--model-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    web.set_defaults(func=cmd_web)
+    return p
+
+
+def cmd_app(args: argparse.Namespace) -> int:
+    from aria_stt.interactive import run_interactive
+
+    return run_interactive(args.model_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.cmd is None:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            from aria_stt.interactive import run_interactive
+
+            return run_interactive()
+        _welcome()
+        return 0
+    try:
+        return int(args.func(args) or 0)
+    except CliError as exc:
+        Console(stderr=True, highlight=False).print(f"  [red]error:[/] {escape(str(exc))}")
+        return 1
+    except KeyboardInterrupt:
+        Console(stderr=True).print("  [dim]stopped[/]")
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

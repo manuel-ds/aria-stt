@@ -23,17 +23,26 @@ from aria_stt.model import AriaSTT, load_model
 
 
 class _AriaCTCOnnxWrapper(nn.Module):
-    """Flat-IO wrapper exposing `(mel, mel_lengths) -> (logits, lengths)` for ONNX export."""
+    """Flat-IO wrapper exposing `(mel, mel_lengths) -> (logits, lengths[, phoneme_logits])` for ONNX export.
+
+    `phoneme_logits` is the intermediate phoneme draft (one frame every 40 ms on the dual-speed model): the
+    network computes it anyway for self-conditioning, so exposing it costs nothing and leaves `logits`
+    unchanged. The browser demo draws it.
+    """
 
     def __init__(self, model: AriaSTT) -> None:
         super().__init__()
         self.model = model
+        self.with_phonemes = model.phoneme_head is not None
 
-    def forward(self, mel: torch.Tensor, mel_lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, mel: torch.Tensor, mel_lengths: torch.Tensor) -> tuple[torch.Tensor, ...]:
         out = self.model(mel, mel_lengths)
         logits: torch.Tensor = out["logits"]  # type: ignore[assignment]
         lengths: torch.Tensor = out["lengths"]  # type: ignore[assignment]
-        return logits, lengths
+        if not self.with_phonemes:
+            return logits, lengths
+        phonemes = next(t for _, t, is_phoneme in out["inter_logits"] if is_phoneme)  # type: ignore[union-attr]
+        return logits, lengths, phonemes
 
 
 class _AriaStreamingOnnxWrapper(nn.Module):
@@ -85,7 +94,7 @@ def verify_onnx_parity(
             pt_len = int(pt_out["lengths"].item())  # type: ignore[union-attr]
 
             ort_logits, ort_lens = sess.run(
-                None,
+                ["logits", "lengths"],
                 {"mel": mel.numpy(), "mel_lengths": mel_lens.numpy()},
             )
             ort_len = int(ort_lens[0])
@@ -135,12 +144,13 @@ def export_onnx(
             opset_version=opset,
             do_constant_folding=True,
             input_names=["mel", "mel_lengths"],
-            output_names=["logits", "lengths"],
+            output_names=["logits", "lengths", *(["phoneme_logits"] if wrapper.with_phonemes else [])],
             dynamic_axes={
                 "mel": {0: "batch", 1: "time"},
                 "mel_lengths": {0: "batch"},
                 "logits": {0: "batch", 1: "t_out"},
                 "lengths": {0: "batch"},
+                **({"phoneme_logits": {0: "batch", 1: "t_phoneme"}} if wrapper.with_phonemes else {}),
             },
             dynamo=False,
         )
