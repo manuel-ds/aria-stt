@@ -66,7 +66,11 @@ def _auto_detect_lm(model_path: Path, explicit_lm: Path | None, no_lm: bool) -> 
         return None
     if explicit_lm is not None:
         return explicit_lm
-    for cand in (model_path.parent / "lm_4gram.binary", model_path.parent / "lm_4gram.arpa"):
+    for cand in (
+        model_path.parent / "lm_4gram.binary",
+        model_path.parent / "lm_4gram_light.binary",
+        model_path.parent / "lm_4gram.arpa",
+    ):
         if cand.exists():
             return cand
     return None
