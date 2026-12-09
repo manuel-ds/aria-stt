@@ -17,7 +17,7 @@ from aria_stt.audio import LogMelSpectrogram, StreamingLogMel
 from aria_stt.ctc import GreedyDecoder, Lexicon, LexiconDecoder
 from aria_stt.dsp import SR, LogMel, StreamingLogMelNp
 from aria_stt.engine import FRAME_SEC, Segment, split_on_pauses
-from aria_stt.formats import to_json, to_srt, to_txt, to_vtt
+from aria_stt.formats import _cue_durations, to_json, to_srt, to_txt, to_vtt
 from aria_stt.hub import ModelStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -232,6 +232,20 @@ def test_subtitle_formats() -> None:
     assert vtt.startswith("WEBVTT\n\n00:00:00.320 --> 00:00:03.840\n")
     data = json.loads(to_json(segs, file="x.wav"))
     assert data["file"] == "x.wav" and len(data["segments"]) == 2
+
+
+def test_subtitles_split_evenly() -> None:
+    # 97 characters: two cues of similar length, not a full cue plus a two-word leftover
+    text = "la superficie della luna è costituita da rocce e polvere e il suo strato esterno si chiama crosta"
+    blocks = to_srt([Segment(0.74, 7.66, text)]).strip().split("\n\n")
+    assert len(blocks) == 2
+    cue_texts = [" ".join(b.split("\n")[2:]) for b in blocks]
+    assert " ".join(cue_texts) == text
+    a, b = (len(x) for x in cue_texts)
+    assert abs(a - b) <= 12
+    # a short cue still stays on screen long enough to be read, when the sentence leaves room for it
+    assert _cue_durations([80, 5], 3.0) == pytest.approx([1.8, 1.2])
+    assert _cue_durations([80, 5], 2.0) == pytest.approx([2.0 * 80 / 85, 2.0 * 5 / 85])
 
 
 # ---------------------------------------------------------------------------
