@@ -5,7 +5,7 @@
 ▶️ [**Try it in your browser**](https://huggingface.co/spaces/manueldona/aria-stt) · 📦 [The model on Hugging Face](https://huggingface.co/manueldona/aria-stt) · 🗣 [Aria, the voice](https://github.com/manuel-ds/aria-tts)
 
 ```bash
-uv tool install "aria-stt[lm] @ git+https://github.com/manuel-ds/aria-stt"
+uv tool install "aria-stt[lm]"
 aria-stt
 ```
 
@@ -165,7 +165,8 @@ All the systems listened to the same test clips, on one thread of a laptop CPU (
 You need [uv](https://docs.astral.sh/uv/) (or pip). Install the `aria-stt` command once:
 
 ```bash
-uv tool install "aria-stt[lm] @ git+https://github.com/manuel-ds/aria-stt"
+uv tool install "aria-stt[lm]"     # or: pip install "aria-stt[lm]"
+uvx aria-stt transcribe call.wav   # or try it once, without installing anything
 ```
 
 `[lm]` adds KenLM for the `light` and `max` language models; it is compiled during the install, so it needs a C++ compiler. Without `[lm]`, Aria-STT uses `2gram`. On Linux the microphone also needs PortAudio (`apt install libportaudio2`). The first time you dictate or transcribe, the network (12 MB) and the language model you use are downloaded from [Hugging Face](https://huggingface.co/manueldona/aria-stt); after that, everything works offline.

@@ -1,0 +1,26 @@
+# Publishes aria-stt to PyPI when a GitHub release is published.
+# Uses PyPI Trusted Publishing: no token is stored anywhere; PyPI trusts this workflow
+# (owner manuel-ds, repository aria-stt, workflow release.yml, environment pypi).
+name: release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # the short-lived identity token PyPI checks
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Check the tag matches the version
+        run: |
+          version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
+          test "${GITHUB_REF_NAME#v}" = "$version" || { echo "tag $GITHUB_REF_NAME != version $version"; exit 1; }
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1

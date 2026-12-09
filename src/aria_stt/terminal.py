@@ -12,7 +12,10 @@ import os
 import sys
 import time
 from collections import deque
-from typing import Self
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing_extensions import Self  # typing.Self needs Python 3.11
 
 _CSI = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end", "3~": "delete"}
 _CONTROL = {"\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\x08": "backspace", "\x15": "ctrl+u"}
