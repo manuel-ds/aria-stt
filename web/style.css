@@ -55,7 +55,6 @@ a { color: inherit; }
 .theme-btn .icon-sun { display: none; }
 :root[data-theme="dark"] .theme-btn .icon-sun { display: block; }
 :root[data-theme="dark"] .theme-btn .icon-moon { display: none; }
-.badge { font-family: "JetBrains Mono", monospace; font-size: 11.5px; padding: 3px 9px; color: var(--ink-3); border: 1px solid var(--line); border-radius: 4px; align-self: flex-start; }
 
 .status { font-size: 13.5px; color: var(--ink-3); display: inline-flex; align-items: center; gap: 8px; }
 .status.error { color: var(--wrong); }
@@ -131,8 +130,12 @@ a { color: inherit; }
 .moods button { font-size: 13.5px; padding: 6px 13px; display: inline-flex; align-items: center; gap: 7px; background: var(--surface); }
 .moods button .tri { font-size: 9px; }
 .hero-status { margin-top: 16px; min-height: 1.6em; justify-content: center; }
+.hero-foot { position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 14px; }
+.hero-jumps { display: flex; gap: 10px; font-size: 13px; color: var(--ink-3); white-space: nowrap; }
+.hero-jumps a { color: var(--ink-2); text-decoration: none; border-bottom: 1px solid var(--line-strong); }
+.hero-jumps a:hover { color: var(--accent); border-color: var(--accent); }
 .scroll-cue {
-  position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); color: var(--ink-3);
+  color: var(--ink-3);
   font-size: 13px; text-decoration: none; display: flex; flex-direction: column; align-items: center; gap: 2px; white-space: nowrap;
 }
 .scroll-cue .cue-arrow { font-size: 18px; animation: bob 2.2s ease-in-out infinite; }
@@ -191,15 +194,21 @@ main { max-width: 840px; margin: 0 auto; padding: 56px 18px 80px; }
 .ch-fact span { display: block; font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 3px; }
 
 /* "under the hood": the same step, in the words of the trade (quiet, mono, for whoever wants it) */
-.spec { margin-top: 18px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }
-.spec-h { font-size: 10.5px !important; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3) !important; margin: 0 0 8px !important; }
-.spec dl { margin: 0; display: grid; gap: 5px; }
+.spec { margin-top: 18px; padding-top: 10px; border-top: 1px dashed var(--line-strong); }
+.spec summary { list-style: none; cursor: pointer; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 2px 0; }
+.spec summary::-webkit-details-marker { display: none; }
+.spec summary::before { content: "▸"; font-size: 13px; line-height: 1; color: var(--ink-3); transition: transform .2s ease; display: inline-block; }
+.spec[open] summary::before { transform: rotate(90deg); }
+.spec summary:hover .spec-h, .spec summary:hover::before { color: var(--accent); }
+.spec-h { font-size: 10.5px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--ink-3); }
+.spec-peek { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11.5px; color: var(--ink-3); }
+.spec[open] .spec-peek { display: none; }
+.spec dl { margin: 10px 0 0; display: grid; gap: 5px; }
 .spec dl > div { display: grid; grid-template-columns: 86px minmax(0, 1fr); gap: 12px; }
 .spec dt { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 11px; line-height: 1.6; color: var(--ink-3); }
 .spec dd { margin: 0; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px; line-height: 1.6; color: var(--ink-2); overflow-wrap: anywhere; }
 .spec sub { font-size: .75em; }
 .chapter .spec { align-self: stretch; }
-.chapter .badge + .spec { margin-top: 16px; }
 .learn-card .spec { margin-top: 14px; }
 .learn-card .spec dl > div { grid-template-columns: 74px minmax(0, 1fr); }
 
