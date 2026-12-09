@@ -222,8 +222,11 @@
     <section id="lab-card" class="card lab-card reveal" data-it-attr='{"aria-label": "Prova Aria-STT"}' data-en-attr='{"aria-label": "Try Aria-STT"}'>
       <div class="examples-head">
         <h3 class="lab-title"><span data-l="it">Registrazioni da provare</span><span data-l="en">Recordings to try</span></h3>
-        <label class="file-btn" for="file"><span data-l="it">↑ Un tuo file</span><span data-l="en">↑ A file of yours</span></label>
-        <input id="file" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.opus,.webm" hidden>
+        <div class="file-pick">
+          <label class="file-btn" for="file"><span data-l="it">↑ Un tuo file</span><span data-l="en">↑ A file of yours</span></label>
+          <span class="file-hint mono"><span>WAV · MP3 · M4A · FLAC</span><span class="hint-sep"> · </span><span>max 2 min</span></span>
+          <input id="file" type="file" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.opus,.webm" hidden>
+        </div>
       </div>
       <div class="examples" id="examples" data-it-attr='{"aria-label": "Registrazioni di esempio"}' data-en-attr='{"aria-label": "Example recordings"}'></div>
       <div id="lab-result" class="lab-result">

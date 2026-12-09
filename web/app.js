@@ -11,6 +11,7 @@ import { lang, t, setLang, onLang, num } from "./i18n.js";
 const SR = 16000;
 const HOP = 1280; // 80 ms, what the microphone worklet sends
 const MAX_FILE_SEC = 120;
+const clock = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
 const $ = (id) => document.getElementById(id);
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -633,6 +634,15 @@ function renderLabResult() {
   } else {
     box.append(tag(t("Aria-STT ha scritto", "Aria-STT wrote")), para("res-text", hyp));
   }
+  if (s.fullSec > MAX_FILE_SEC) {
+    const c = document.createElement("p");
+    c.className = "res-cut";
+    c.textContent = t(
+      `Trascritti i primi ${clock(MAX_FILE_SEC)} di ${clock(s.fullSec)}, il limite nel browser. Per file più lunghi c’è la CLI, senza limiti.`,
+      `Transcribed the first ${clock(MAX_FILE_SEC)} of ${clock(s.fullSec)}, the browser limit. For longer files there is the CLI, with no limit.`,
+    );
+    box.append(c);
+  }
   if (r.greedyText && r.greedyText !== r.text) {
     const g = document.createElement("p");
     g.className = "res-greedy";
@@ -678,9 +688,10 @@ async function labFile(file) {
   if (!file || !ready) return;
   try {
     let pcm = await decode16k(await file.arrayBuffer());
+    const fullSec = pcm.length / SR;
     if (pcm.length > MAX_FILE_SEC * SR) pcm = pcm.slice(0, MAX_FILE_SEC * SR);
     const name = file.name.replace(/\.[^.]+$/, "");
-    runLab({ name: [name, name], pcm });
+    runLab({ name: [name, name], pcm, fullSec });
   } catch (err) {
     labState = { name: [file.name, file.name], error: String(err.message || err) };
     renderLabResult();

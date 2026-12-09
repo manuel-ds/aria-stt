@@ -241,6 +241,8 @@ main { max-width: 840px; margin: 0 auto; padding: 56px 18px 80px; }
 .examples-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
 .lab-title { font-family: "Instrument Serif", Georgia, serif; font-size: 26px; font-weight: 400; margin: 0; }
 .file-btn { font-size: 12.5px; font-weight: 600; padding: 6px 12px; white-space: nowrap; }
+.file-pick { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; flex: none; }
+.file-hint { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
 .examples { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
 .examples button {
   text-align: left; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0;
@@ -262,6 +264,7 @@ main { max-width: 840px; margin: 0 auto; padding: 56px 18px 80px; }
 .res-text .miss { color: var(--wrong); text-decoration: underline wavy var(--wrong); text-underline-offset: 4px; text-decoration-thickness: 1px; }
 .res-greedy { font-size: 13px; color: var(--ink-3); margin: 0 0 12px; }
 .res-greedy i { font-family: "Instrument Serif", Georgia, serif; font-size: 16px; color: var(--ink-2); }
+.res-cut { font-size: 13px; color: var(--ink-3); margin: 0 0 12px; }
 .res-bar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; }
 .res-bar .telemetry { font-size: 12px; color: var(--ink-3); }
 .res-actions { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -339,6 +342,10 @@ footer a:hover { color: var(--accent); border-color: var(--accent); }
   .bench th, .bench td { white-space: normal; }
   .bench td:last-child { white-space: nowrap; }
   .bench td .sub { font-size: 11px; }
+  .examples-head { flex-wrap: wrap; }
+  .file-pick { width: 100%; flex-direction: row; align-items: center; gap: 10px; }
+  .file-hint { display: flex; flex-direction: column; line-height: 1.4; }
+  .hint-sep { display: none; }
   .spec dl > div, .learn-card .spec dl > div { grid-template-columns: 1fr; gap: 0; }
   .stage-wrap { top: 10px; height: 50vh; height: 50svh; }
   .stage-wrap::before, .stage-wrap::after { content: ""; position: absolute; left: -18px; right: -18px; pointer-events: none; }
