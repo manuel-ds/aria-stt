@@ -50,6 +50,7 @@ onLang(() => {
 const wind = new Wind($("wind"), { reducedMotion: reduced });
 wind.start();
 const story = new Story($("story"), { onListen: () => toggleStagePlay(), reducedMotion: reduced });
+document.fonts?.ready.then(() => story.fitDom()); // the serif arrives late: measure again
 let storySrc = null; // { title, pcm, ref }
 
 const revealer = new IntersectionObserver((entries) => {
@@ -180,6 +181,12 @@ async function loadClip(clip) {
   return clipCache.get(clip.id);
 }
 
+// On iOS, Web Audio follows the silent switch unless the page says it is playing media (Safari 16.4+);
+// before recording the session goes back to "auto", which lets Safari switch to play-and-record.
+function audioSession(type) {
+  try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {}
+}
+
 let playCtx = null;
 function audioCtx() {
   if (!playCtx || playCtx.state === "closed") playCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -189,6 +196,7 @@ function audioCtx() {
 
 /** Plays 16 kHz audio; returns { time(), stop(), ended } and calls onEnd once. */
 function playPcm(pcm, onEnd = () => {}) {
+  audioSession("playback");
   const ctx = audioCtx();
   const buf = ctx.createBuffer(1, pcm.length, SR);
   buf.copyToChannel(pcm, 0);
@@ -377,6 +385,7 @@ async function startMic() {
   await engineBusy;
   stopStagePlay();
   let stream, ctx, node;
+  audioSession("auto");
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },

@@ -128,6 +128,7 @@ export class Story {
     this.peaks = null;
     this.heat = null;
     if (this.data) Object.assign(this.data, viewOf(this.data, this.phone));
+    this.fitDom();
   }
 
   // which chapter is in front, and how far through it we are
@@ -246,13 +247,29 @@ export class Story {
       const ref = wordsOf(d.ref);
       const a = alignWords(ref, final), b = alignWords(ref, greedy);
       this.dom.append(tag(L("Riferimento", "Reference")), line("read-l2 words-ref", ref, a.refBad, "miss"));
+      // two halves that wrap as a whole on narrow screens
       const score = el("p", "read-score mono");
-      score.textContent = L(
-        `parole sbagliate: ${b.errors} → ${a.errors} su ${ref.length} · WER ${num((100 * b.errors) / ref.length, 1)}% → ${num((100 * a.errors) / ref.length, 1)}%`,
-        `wrong words: ${b.errors} → ${a.errors} of ${ref.length} · WER ${num((100 * b.errors) / ref.length, 1)}% → ${num((100 * a.errors) / ref.length, 1)}%`,
+      score.append(
+        el("span", "", L(`parole sbagliate: ${b.errors} → ${a.errors} su ${ref.length}`, `wrong words: ${b.errors} → ${a.errors} of ${ref.length}`)),
+        " · ",
+        el("span", "", `WER ${num((100 * b.errors) / ref.length, 1)}% → ${num((100 * a.errors) / ref.length, 1)}%`),
       );
       this.dom.append(score);
     }
+    this.fitDom();
+  }
+
+  // On short stages (a phone) the three readings may not fit: shrink the type until they do,
+  // so the last line never slides under the stage's caption bar.
+  fitDom() {
+    const dom = this.dom;
+    dom.style.setProperty("--fit", "1");
+    const first = dom.firstElementChild, last = dom.lastElementChild;
+    if (this.scene !== "words" || !first || !dom.clientHeight) return;
+    const st = getComputedStyle(dom);
+    const room = dom.clientHeight - parseFloat(st.paddingTop) - parseFloat(st.paddingBottom);
+    const used = () => last.offsetTop + last.offsetHeight - first.offsetTop;
+    for (let f = 0.98; f >= 0.64 && used() > room; f -= 0.02) dom.style.setProperty("--fit", f.toFixed(2));
   }
 
   // --- drawing -------------------------------------------------------------------------------------
