@@ -1,6 +1,6 @@
 [project]
 name = "aria-stt"
-version = "2.0.0"
+version = "2.0.1"
 description = "Italian speech to text on your device: a 12 MB streaming model, built from scratch"
 dynamic = ["readme"]  # README.md with absolute links, see tool.hatch.metadata.hooks.fancy-pypi-readme
 license = "MIT"
@@ -29,9 +29,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # The KenLM 4-gram language models (`--lm light` and `--lm max`); KenLM is compiled on install.
+# KenLM has no Windows wheels and rarely builds there: on Windows `[lm]` adds nothing and 2gram is used.
 lm = [
-    "kenlm>=0.2",
-    "pyctcdecode>=0.5",
+    "kenlm>=0.2; sys_platform != 'win32'",
+    "pyctcdecode>=0.5; sys_platform != 'win32'",
 ]
 
 [project.urls]

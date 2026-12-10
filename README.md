@@ -169,7 +169,7 @@ uv tool install "aria-stt[lm]"     # or: pip install "aria-stt[lm]"
 uvx aria-stt transcribe call.wav   # or try it once, without installing anything
 ```
 
-`[lm]` adds KenLM for the `light` and `max` language models; it is compiled during the install, so it needs a C++ compiler. Without `[lm]`, Aria-STT uses `2gram`. On Linux the microphone also needs PortAudio (`apt install libportaudio2`). The first time you dictate or transcribe, the network (12 MB) and the language model you use are downloaded from [Hugging Face](https://huggingface.co/manueldona/aria-stt); after that, everything works offline.
+`[lm]` adds KenLM for the `light` and `max` language models; it is compiled during the install, so it needs a C++ compiler. Without `[lm]`, Aria-STT uses `2gram`. On Windows KenLM doesn't build, so `[lm]` is skipped and Aria-STT uses `2gram`; for `light` and `max` there, use [WSL](https://learn.microsoft.com/windows/wsl/). On Linux the microphone also needs PortAudio (`apt install libportaudio2`). The first time you dictate or transcribe, the network (12 MB) and the language model you use are downloaded from [Hugging Face](https://huggingface.co/manueldona/aria-stt); after that, everything works offline.
 
 **In a terminal**, `aria-stt` alone opens a small menu (↑↓ and Enter): dictate, transcribe a file or a folder, choose the microphone and the language model. Your choices are remembered. Each part is also a command of its own:
 

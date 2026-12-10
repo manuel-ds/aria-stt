@@ -92,10 +92,12 @@ def _lm_choice(requested: str | None, ui: Console) -> str:
     lm = requested or default_lm()
     prof = LM_PROFILES.get(lm)
     if prof is not None and prof.needs_kenlm and not kenlm_available():
-        ui.print(
-            f"  [yellow]The {lm} language model needs KenLM[/], which isn't installed: using 2gram.\n"
-            "  [dim]Install it with: pip install 'aria-stt[lm]'  (or: uv tool install 'aria-stt[lm]')[/]"
+        hint = (
+            "KenLM doesn't install on Windows: for light and max, use WSL"
+            if sys.platform == "win32"
+            else "Install it with: pip install 'aria-stt[lm]'  (or: uv tool install 'aria-stt[lm]')"
         )
+        ui.print(f"  [yellow]The {lm} language model needs KenLM[/], which isn't installed: using 2gram.\n  [dim]{hint}[/]")
         return "2gram"
     if prof is None and not Path(lm).exists():
         raise CliError(f"--lm must be one of {', '.join(LM_PROFILES)} or an existing file, got {lm!r}")
