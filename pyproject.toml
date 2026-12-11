@@ -1,6 +1,6 @@
 [project]
 name = "aria-stt"
-version = "2.0.1"
+version = "2.0.2"
 description = "Italian speech to text on your device: a 12 MB streaming model, built from scratch"
 dynamic = ["readme"]  # README.md with absolute links, see tool.hatch.metadata.hooks.fancy-pypi-readme
 license = "MIT"
