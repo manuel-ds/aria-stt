@@ -198,7 +198,7 @@ def build_bigram_from_arpa(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Build compact gzipped 1-gram or 2-gram Italian lexicon for Aria-STT")
+    p = argparse.ArgumentParser(description="Build compact gzipped 1-gram or 2-gram Italian lexicon for Aria-stt")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--input", type=Path, help="Path to unigrams.txt or unigrams_freq.tsv (1-gram mode)")
     src.add_argument("--arpa", type=Path, help="Path to KenLM 2-gram .arpa file (2-gram mode)")

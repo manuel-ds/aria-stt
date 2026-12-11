@@ -444,7 +444,7 @@ class Session:
 
     def run(self) -> int:
         ui = self.ui
-        ui.print(f"\n  [bold {ACCENT}]Aria-STT[/] · Italian speech to text, on your device  [dim]v{_version()}[/]")
+        ui.print(f"\n  [bold {ACCENT}]Aria-stt[/] · Italian speech to text, on your device  [dim]v{_version()}[/]")
         ui.print("  [dim]12 MB model · your voice never leaves your computer[/]\n")
         actions = {
             "dictate": self.dictate,

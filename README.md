@@ -1,6 +1,6 @@
-# Aria-STT
+# Aria-stt
 
-**A tiny Italian ear, built from scratch, explained step by step.** Aria-STT writes down spoken Italian, from a recording or live while you speak. The network has 11.5 million parameters (12 MB) and, on a single CPU thread of a laptop, transcribes more than 100 times faster than real time. It runs entirely on your device, in a terminal or in a web page: your voice never leaves your computer. It is the twin of [Aria](https://github.com/manuel-ds/aria-tts), which reads Italian aloud.
+**A tiny Italian ear, built from scratch, explained step by step.** Aria-stt writes down spoken Italian, from a recording or live while you speak. The network has 11.5 million parameters (12 MB) and, on a single CPU thread of a laptop, transcribes more than 100 times faster than real time. It runs entirely on your device, in a terminal or in a web page: your voice never leaves your computer. It is the twin of [Aria](https://github.com/manuel-ds/aria-tts), which reads Italian aloud.
 
 ▶️ [**Try it in your browser**](https://huggingface.co/spaces/manueldona/aria-stt) · 📦 [The model on Hugging Face](https://huggingface.co/manueldona/aria-stt) · 🗣 [Aria, the voice](https://github.com/manuel-ds/aria-tts)
 
@@ -9,11 +9,11 @@ uv tool install "aria-stt[lm]"
 aria-stt
 ```
 
-This README is meant to be read like a short lesson: first we follow one sentence from the microphone to the screen, then we see how Aria-STT listens live, how it learned, how it compares with other models, and how to rebuild everything yourself.
+This README is meant to be read like a short lesson: first we follow one sentence from the microphone to the screen, then we see how Aria-stt listens live, how it learned, how it compares with other models, and how to rebuild everything yourself.
 
 ## The journey of a sentence
 
-Let's follow a real phone call from the MInDS-14 test set, a customer talking to a bank: *"Avrei bisogno di versare del denaro sul mio conto, come posso fare?"* ("I need to deposit money into my account, how do I do it?"). Aria-STT never heard this recording while it was learning.
+Let's follow a real phone call from the MInDS-14 test set, a customer talking to a bank: *"Avrei bisogno di versare del denaro sul mio conto, come posso fare?"* ("I need to deposit money into my account, how do I do it?"). Aria-stt never heard this recording while it was learning.
 
 ```
  8.3 seconds of a phone call: 16,000 numbers per second
@@ -55,7 +55,7 @@ Every 80 ms the last block gives a probability to each of **1,024 word pieces** 
 
 Read aloud, it says *avrei bisogno diversare del denaro sul mio conto come posso fare*. Almost right: *di versare* has been glued into one word that doesn't exist.
 
-All of this takes a single pass through the network, for the whole recording at once. That is why Aria-STT is fast: Whisper, for comparison, writes one piece at a time, running its decoder again for each.
+All of this takes a single pass through the network, for the whole recording at once. That is why Aria-stt is fast: Whisper, for comparison, writes one piece at a time, running its decoder again for each.
 
 [`src/aria_stt/model.py`](src/aria_stt/model.py) (the network), [`src/aria_stt/engine.py`](src/aria_stt/engine.py) (running it with ONNX Runtime, without PyTorch)
 
@@ -77,7 +77,7 @@ There are three language models, from small to large:
 
 ## Live, piece by piece
 
-For a file, the network sees the whole recording at once. Live, it can't wait for you to finish. Aria-STT listens in **chunks of 480 ms**, and each chunk may peek **160 ms** into the future, so a word appears on screen about **0.64 seconds** after you say it. The past is kept in a cache: the last four chunks (1.9 seconds) for the attention, and the last frames for the convolutions.
+For a file, the network sees the whole recording at once. Live, it can't wait for you to finish. Aria-stt listens in **chunks of 480 ms**, and each chunk may peek **160 ms** into the future, so a word appears on screen about **0.64 seconds** after you say it. The past is kept in a cache: the last four chunks (1.9 seconds) for the attention, and the last frames for the convolutions.
 
 ```
  you speak ─► │ 480 ms │ 480 ms │ 480 ms │ 480 ms │ now │ +160 ms │
@@ -92,7 +92,7 @@ Around the network, the terminal adds a few small things a microphone needs: a f
 
 [`src/aria_stt/engine.py`](src/aria_stt/engine.py) (`StreamState`, `LiveRecognizer`, `split_on_pauses`), [`src/aria_stt/dsp.py`](src/aria_stt/dsp.py) (filter, voice detector, volume)
 
-## How Aria-STT learned
+## How Aria-stt learned
 
 ### The data: 1,143 hours of Italian, all with open licenses
 
@@ -103,7 +103,7 @@ Around the network, the terminal adds a few small things a microphone needs: a f
 | VoxPopuli | 45 | speeches in the European Parliament | CC0 |
 | YODAS-Granary | 601 | YouTube videos: talks, vlogs, interviews, everyday speech | CC BY 3.0 |
 
-Subtitles found online are often wrong: shifted in time, cut, or written by another speech recognizer. So a **teacher** checked them. NVIDIA's Italian FastConformer (115M parameters, ten times bigger than Aria-STT) listened to every YouTube and Parliament clip, and clips where its transcription and the subtitle disagreed on more than 15% of the letters were dropped. The teacher only cleaned the data: nothing of it is inside Aria-STT.
+Subtitles found online are often wrong: shifted in time, cut, or written by another speech recognizer. So a **teacher** checked them. NVIDIA's Italian FastConformer (115M parameters, ten times bigger than Aria-stt) listened to every YouTube and Parliament clip, and clips where its transcription and the subtitle disagreed on more than 15% of the letters were dropped. The teacher only cleaned the data: nothing of it is inside Aria-stt.
 
 The test sets, FLEURS (Wikipedia-style sentences read aloud) and MInDS-14 (phone calls to a bank, recorded at 8 kHz), were kept completely out of training.
 
@@ -150,14 +150,14 @@ All the systems listened to the same test clips, on one thread of a laptop CPU (
 | whisper-base | ~75 MB | no | 15.3% | 28.7% | 13× |
 | Vosk small 0.22 | 91 MB | yes | 9.8% | 20.7% | 13× |
 | whisper-small | ~245 MB | no | 7.2% | 19.4% | 5× |
-| Aria-STT, no language model | 12 MB | yes | 13.0% | 20.2% | 167× |
-| **Aria-STT + `2gram`** (the browser) | **15 MB** | yes | **9.3%** · live 10.8% | **17.9%** · live 21.5% | 102–160× |
-| **Aria-STT + `light`** | **68 MB** | yes | **7.3%** · live 8.4% | **16.2%** · live 19.3% | 109–168× |
-| **Aria-STT + `max`** | **352 MB** | yes | **6.9%** · live 7.9% | **16.2%** · live 19.0% | 103–155× |
+| Aria-stt, no language model | 12 MB | yes | 13.0% | 20.2% | 167× |
+| **Aria-stt + `2gram`** (the browser) | **15 MB** | yes | **9.3%** · live 10.8% | **17.9%** · live 21.5% | 102–160× |
+| **Aria-stt + `light`** | **68 MB** | yes | **7.3%** · live 8.4% | **16.2%** · live 19.3% | 109–168× |
+| **Aria-stt + `max`** | **352 MB** | yes | **6.9%** · live 7.9% | **16.2%** · live 19.0% | 103–155× |
 
-- With `light`, Aria-STT is within 0.1 points of whisper-small on FLEURS and clearly better on phone calls, while running 20 to 30 times faster. It makes fewer mistakes than Vosk on both tests, even live.
+- With `light`, Aria-stt is within 0.1 points of whisper-small on FLEURS and clearly better on phone calls, while running 20 to 30 times faster. It makes fewer mistakes than Vosk on both tests, even live.
 - In the browser, at 15 MB, it does better than whisper-base, which is five times bigger.
-- **What is compared.** Only words: everything is lowercased and punctuation removed, since Aria-STT writes neither (Whisper does). Sentences with digits are left out (703 of FLEURS's 865, 690 of MInDS-14's 696 remain), because "2004" against "duemilaquattro" is a question of style, not of hearing. Whisper runs with faster-whisper (int8, beam 5).
+- **What is compared.** Only words: everything is lowercased and punctuation removed, since Aria-stt writes neither (Whisper does). Sentences with digits are left out (703 of FLEURS's 865, 690 of MInDS-14's 696 remain), because "2004" against "duemilaquattro" is a question of style, not of hearing. Whisper runs with faster-whisper (int8, beam 5).
 - **A home advantage.** FLEURS sentences come from Wikimedia sites, and all three language models have read Italian Wikipedia. The style is familiar to them, and some FLEURS sentences may even be in their text. MInDS-14 has no such advantage, and the ranking holds there too.
 
 ## Use it
@@ -169,7 +169,7 @@ uv tool install "aria-stt[lm]"     # or: pip install "aria-stt[lm]"
 uvx aria-stt transcribe call.wav   # or try it once, without installing anything
 ```
 
-`[lm]` adds KenLM for the `light` and `max` language models; it is compiled during the install, so it needs a C++ compiler. Without `[lm]`, Aria-STT uses `2gram`. On Windows KenLM doesn't build, so `[lm]` is skipped and Aria-STT uses `2gram`; for `light` and `max` there, use [WSL](https://learn.microsoft.com/windows/wsl/). On Linux the microphone also needs PortAudio (`apt install libportaudio2`). The first time you dictate or transcribe, the network (12 MB) and the language model you use are downloaded from [Hugging Face](https://huggingface.co/manueldona/aria-stt); after that, everything works offline.
+`[lm]` adds KenLM for the `light` and `max` language models; it is compiled during the install, so it needs a C++ compiler. Without `[lm]`, Aria-stt uses `2gram`. On Windows KenLM doesn't build, so `[lm]` is skipped and Aria-stt uses `2gram`; for `light` and `max` there, use [WSL](https://learn.microsoft.com/windows/wsl/). On Linux the microphone also needs PortAudio (`apt install libportaudio2`). The first time you dictate or transcribe, the network (12 MB) and the language model you use are downloaded from [Hugging Face](https://huggingface.co/manueldona/aria-stt); after that, everything works offline.
 
 **In a terminal**, `aria-stt` alone opens a small menu (↑↓ and Enter): dictate, transcribe a file or a folder, choose the microphone and the language model. Your choices are remembered. Each part is also a command of its own:
 
@@ -196,7 +196,7 @@ While you dictate:
 
 Finished lines scroll up with their time; the line you are saying changes as you speak, until a pause closes it.
 
-If the microphone changes while you talk (you unplug it, or your iPhone stops being one), Aria-STT notices, switches, and writes it in the text.
+If the microphone changes while you talk (you unplug it, or your iPhone stops being one), Aria-stt notices, switches, and writes it in the text.
 
 **From Python:**
 
@@ -216,7 +216,7 @@ for seg in transcribe_audio(load_audio("call.wav"), model, decoder):
 
 ## What it can't do (yet)
 
-- **No punctuation, no capitals, numbers in words.** Aria-STT writes *avrei bisogno di versare del denaro sul mio conto come posso fare*, not *Avrei bisogno di versare del denaro sul mio conto, come posso fare?*, and *quindici metri*, not *15 metri*. Restoring them is the job of the next project, **Aria-Punct**, which will listen to the voice (pauses, melody) as well as read the words.
+- **No punctuation, no capitals, numbers in words.** Aria-stt writes *avrei bisogno di versare del denaro sul mio conto come posso fare*, not *Avrei bisogno di versare del denaro sul mio conto, come posso fare?*, and *quindici metri*, not *15 metri*. Restoring them is the job of the next project, **Aria-Punct**, which will listen to the voice (pauses, melody) as well as read the words.
 - **Acronyms and foreign names.** From FLEURS: *secondo la **faa** il sistema **nextgen** permetterebbe agli aerei…* becomes *secondo la **fa** il sistema **ex g** permetterebbe agli aerei…*. A word the language model has never seen is hard to write down.
 - **English inside Italian.** English words in an Italian sentence tend to turn into Italian-sounding ones.
 - **Phone calls are harder.** At 8 kHz, about one word in six is still wrong (16.2%).
@@ -274,7 +274,7 @@ uv run pytest                          # the tests, including Python ⇄ JavaScr
 
 ## Data, credits and license
 
-The code and the model are released under the [MIT license](LICENSE). Aria-STT was trained from scratch; what it learned from:
+The code and the model are released under the [MIT license](LICENSE). Aria-stt was trained from scratch; what it learned from:
 
 - **Mozilla Common Voice** (CC0), **VoxPopuli** by Meta (CC0), **Multilingual LibriSpeech** by Meta (CC BY 4.0) and **YODAS-Granary** by ESPnet and NVIDIA (CC BY 3.0): the training speech.
 - **NVIDIA `stt_it_fastconformer_hybrid_large_pc`** (CC BY 4.0): the teacher that filtered the YouTube and Parliament clips. Not part of the model.

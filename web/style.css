@@ -1,4 +1,4 @@
-/* Aria-STT web demo: the twin of Aria's page. Paper and ink, one accent, flat controls with a
+/* Aria-stt web demo: the twin of Aria's page. Paper and ink, one accent, flat controls with a
    hairline; serif for the words, sans for the explanations, mono for the numbers. */
 
 :root, :root[data-theme="light"] {
@@ -227,7 +227,7 @@ main { max-width: 840px; margin: 0 auto; padding: 56px 18px 80px; }
 .stage-wait { margin: auto; color: var(--ink-3); font-style: italic; font-family: "Instrument Serif", Georgia, serif; font-size: 26px; text-align: center; }
 .muted { color: var(--ink-3); }
 
-/* ---------- how Aria-STT learned ---------- */
+/* ---------- how Aria-stt learned ---------- */
 .learn { margin-top: 90px; }
 .learn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .learn-card { padding: 20px 22px; }

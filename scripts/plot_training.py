@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a clean vector SVG (or high-DPI PNG) training chart from Aria-STT `metrics.jsonl`.
+"""Generate a clean vector SVG (or high-DPI PNG) training chart from Aria-stt `metrics.jsonl`.
 
 Usage:
     python scripts/plot_training.py --metrics runs/v2_emformer/metrics.jsonl --out assets/training_curves.svg
@@ -197,10 +197,10 @@ def plot_training_curves(metrics_path: Path, out_path: Path, title: str) -> None
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Plot Aria-STT training curves from metrics.jsonl.")
+    p = argparse.ArgumentParser(description="Plot Aria-stt training curves from metrics.jsonl.")
     p.add_argument("--metrics", type=Path, default=Path("runs/v2_emformer/metrics.jsonl"))
     p.add_argument("--out", type=Path, default=Path("assets/training_curves.svg"))
-    p.add_argument("--title", type=str, default="How Aria-STT learned")
+    p.add_argument("--title", type=str, default="How Aria-stt learned")
     args = p.parse_args()
     plot_training_curves(args.metrics, args.out, args.title)
 

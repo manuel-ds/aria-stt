@@ -1,6 +1,6 @@
 // The page's two languages. Static text lives in the HTML twice ([data-l="it"] and [data-l="en"]),
 // one of the two hidden by CSS; text made by the scripts goes through t(italian, english).
-// Aria-STT always listens to Italian: only the page's own words change.
+// Aria-stt always listens to Italian: only the page's own words change.
 const KEY = "aria-stt-lang";
 const listeners = [];
 

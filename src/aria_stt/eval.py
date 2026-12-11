@@ -1,4 +1,4 @@
-"""Evaluation & CPU RTFx benchmarking for Aria-STT checkpoints.
+"""Evaluation & CPU RTFx benchmarking for Aria-stt checkpoints.
 
 Usage:
     uv run python -m aria_stt.eval --model runs/v2_emformer/best.safetensors --data data/v2 --split test
@@ -166,7 +166,7 @@ def evaluate_checkpoint(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(prog="python -m aria_stt.eval", description="Evaluate an Aria-STT checkpoint.")
+    p = argparse.ArgumentParser(prog="python -m aria_stt.eval", description="Evaluate an Aria-stt checkpoint.")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--split", type=str, default="test")

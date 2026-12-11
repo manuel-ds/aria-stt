@@ -32,7 +32,7 @@ MODEL_FILES = (
 )
 
 SPACE_README = """---
-title: Aria-STT
+title: Aria-stt
 emoji: 🎙️
 colorFrom: gray
 colorTo: blue
@@ -45,7 +45,7 @@ models:
   - manueldona/aria-stt
 ---
 
-# Aria-STT, in the browser
+# Aria-stt, in the browser
 
 Italian speech to text that runs entirely in this page: an 11.5M-parameter streaming model (ONNX int8,
 onnxruntime-web), a log-Mel front-end and a CTC beam search with a 2-gram language model, all in plain
@@ -95,7 +95,7 @@ def upload(out: Path, space_id: str, private: bool) -> None:
         repo_id=space_id,
         repo_type="space",
         folder_path=str(out),
-        commit_message="Aria-STT browser demo",
+        commit_message="Aria-stt browser demo",
         delete_patterns=["*"],  # the Space mirrors the build exactly
     )
     print(f"uploaded to https://huggingface.co/spaces/{space_id} ({info.oid[:8]})")

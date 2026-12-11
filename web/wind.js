@@ -1,5 +1,5 @@
-// The air behind Aria-STT, the twin of Aria's wind: thin filaments drifting along a smooth, slowly changing
-// flow field. Here it is your voice that moves them: loudness → speed and ink; while Aria-STT listens, the
+// The air behind Aria-stt, the twin of Aria's wind: thin filaments drifting along a smooth, slowly changing
+// flow field. Here it is your voice that moves them: loudness → speed and ink; while Aria-stt listens, the
 // air is drawn gently towards the middle, like sound into an ear. The pointer stirs it.
 
 // --- 3D simplex noise (Stefan Gustavson's algorithm, public domain) --------------------------

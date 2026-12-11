@@ -1,4 +1,4 @@
-"""Baseline benchmark: Aria-STT against Whisper (faster-whisper) and Vosk on the same held-out test clips.
+"""Baseline benchmark: Aria-stt against Whisper (faster-whisper) and Vosk on the same held-out test clips.
 
 Usage:
     # 1. the held-out test sets only (same deterministic clips as the pod runs: FLEURS and MInDS-14 in full,

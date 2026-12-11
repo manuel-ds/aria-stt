@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231c1b19'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='21' fill='%23f6f4ef' text-anchor='middle'%3EA%3C/text%3E%3C/svg%3E">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Aria-STT · un orecchio italiano nel browser</title>
-<meta name="description" content="Aria-STT: un riconoscitore vocale italiano da 11,5M parametri costruito da zero. Parlagli e scopri come funziona, passo dopo passo, nel tuo browser.">
+<title>Aria-stt · un orecchio italiano nel browser</title>
+<meta name="description" content="Aria-stt: un riconoscitore vocale italiano da 11,5M parametri costruito da zero. Parlagli e scopri come funziona, passo dopo passo, nel tuo browser.">
 <script>
   // the theme before the first paint: the saved one, or the system's
   (function () {
@@ -23,7 +23,7 @@
 </head>
 <body>
 <!-- HERO: the wind, the name, the microphone -->
-<section id="hero" class="hero" aria-label="Aria-STT">
+<section id="hero" class="hero" aria-label="Aria-stt">
   <canvas id="wind" class="wind" aria-hidden="true"></canvas>
   <div class="hero-tools">
     <button id="lang-toggle" class="lang-btn" type="button"
@@ -37,7 +37,7 @@
     </button>
   </div>
   <div class="hero-inner">
-    <h1 class="hero-title" aria-label="Aria-STT">Aria<span class="hero-tag" aria-hidden="true">stt</span></h1>
+    <h1 class="hero-title" aria-label="Aria-stt">Aria<span class="hero-tag" aria-hidden="true">stt</span></h1>
     <p class="hero-sub"><span data-l="it">Un orecchio italiano fatto d’aria. <span>Scrive quello che dici, mentre lo dici.</span></span><span data-l="en">An Italian ear made of air. <span>It writes down what you say, as you say it.</span></span></p>
     <div id="hero-words" class="hero-words" aria-live="polite">
       <p class="hint"><span data-l="it">Premi ● e parla in italiano: le parole arrivano mentre parli.</span><span data-l="en">Press ● and speak Italian: the words arrive as you talk.</span></p>
@@ -52,7 +52,7 @@
       <span id="clock" class="clock mono">0:00</span>
     </div>
     <div id="hero-examples" class="moods" role="group" data-it-attr='{"aria-label": "Esempi da ascoltare"}' data-en-attr='{"aria-label": "Examples to listen to"}'></div>
-    <span id="status" class="status hero-status" role="status"><span class="pulse"></span> <span data-l="it">Caricamento di Aria-STT…</span><span data-l="en">Loading Aria-STT…</span></span>
+    <span id="status" class="status hero-status" role="status"><span class="pulse"></span> <span data-l="it">Caricamento di Aria-stt…</span><span data-l="en">Loading Aria-stt…</span></span>
   </div>
   <div class="hero-foot">
     <nav class="hero-jumps" data-it-attr='{"aria-label": "Scorciatoie"}' data-en-attr='{"aria-label": "Shortcuts"}'><a href="#lab"><span data-l="it">Prova un tuo file</span><span data-l="en">Try a file of yours</span></a><span aria-hidden="true">·</span><a href="#bench"><span data-l="it">Confronto con Whisper</span><span data-l="en">Compared with Whisper</span></a></nav>
@@ -61,11 +61,11 @@
 </section>
 
 <main id="studio">
-  <!-- THE STORY: one recording's journey through Aria-STT (sticky stage + chapters) -->
-  <section id="story" class="story" data-it-attr='{"aria-label": "Come fa Aria-STT ad ascoltare"}' data-en-attr='{"aria-label": "How Aria-STT listens"}'>
+  <!-- THE STORY: one recording's journey through Aria-stt (sticky stage + chapters) -->
+  <section id="story" class="story" data-it-attr='{"aria-label": "Come fa Aria-stt ad ascoltare"}' data-en-attr='{"aria-label": "How Aria-stt listens"}'>
     <header class="story-head reveal">
       <p class="kicker"><span data-l="it">Il viaggio di una frase</span><span data-l="en">The journey of a sentence</span></p>
-      <h2><span data-l="it">Come fa Aria-STT ad ascoltare</span><span data-l="en">How Aria-STT listens</span></h2>
+      <h2><span data-l="it">Come fa Aria-stt ad ascoltare</span><span data-l="en">How Aria-stt listens</span></h2>
       <p><span data-l="it">Dalla waveform al testo, in sei passi. Ogni scena è calcolata adesso, nel tuo browser, su una registrazione vera: parla al microfono qui sopra e diventa la tua.</span><span data-l="en">From waveform to text, in six steps. Every scene is computed right now, in your browser, on a real recording: speak into the microphone above and it becomes yours.</span></p>
     </header>
     <div class="story-body">
@@ -145,8 +145,8 @@
           <p data-l="en">Greedy decoding errs mostly on word boundaries and single letters. A <strong>prefix beam search</strong> keeps <strong>28 hypotheses</strong> open and rescores them with a bigram <strong>language model</strong>: 180,000 words and 220,000 pairs, from Wikipedia and the training texts, in 2.9 MB.</p>
           <p data-l="it">Nel riquadro: l’output greedy, quello con il language model e, per gli esempi, il riferimento. Le parole cambiate dal language model sono evidenziate.</p>
           <p data-l="en">In the frame: the greedy output, the one with the language model and, for the examples, the reference. Words changed by the language model are highlighted.</p>
-          <p class="ch-fact" data-l="it"><span>Nota</span> Nel browser il 2-gram vale quasi 4 punti di WER su FLEURS (dal 13,0% al 9,3%). Da terminale Aria-STT può usare un 4-gram KenLM da 54 o 338 MB e scendere al 7,3% e al 6,9%.</p>
-          <p class="ch-fact" data-l="en"><span>Note</span> In the browser the 2-gram is worth almost 4 points of WER on FLEURS (from 13.0% to 9.3%). From the terminal Aria-STT can use a 54 or 338 MB KenLM 4-gram and get down to 7.3% and 6.9%.</p>
+          <p class="ch-fact" data-l="it"><span>Nota</span> Nel browser il 2-gram vale quasi 4 punti di WER su FLEURS (dal 13,0% al 9,3%). Da terminale Aria-stt può usare un 4-gram KenLM da 54 o 338 MB e scendere al 7,3% e al 6,9%.</p>
+          <p class="ch-fact" data-l="en"><span>Note</span> In the browser the 2-gram is worth almost 4 points of WER on FLEURS (from 13.0% to 9.3%). From the terminal Aria-stt can use a 54 or 338 MB KenLM 4-gram and get down to 7.3% and 6.9%.</p>
           <details class="spec" data-l="it"><summary><span class="spec-h">Dettagli</span><span class="spec-peek">beam 28 · 2-gram KN · α 0,35 · β 1,8</span></summary><dl><div><dt>Ricerca</dt><dd>prefix beam search CTC, 28 ipotesi (24 dal vivo)</dd></div><div><dt>LM</dt><dd>2-gram di parole, Kneser-Ney con backoff (KenLM, --prune 0 3): 180.000 parole, 220.000 coppie</dd></div><div><dt>Punteggio</dt><dd>log p<sub>CTC</sub> + 0,35 · ln p<sub>LM</sub> + 1,8 per parola; le parole fuori lessico pagano log₁₀ p = −10,73</dd></div><div><dt>JS</dt><dd>ctc_decoder.js, stessi risultati del decoder Python (test di parità)</dd></div></dl></details>
           <details class="spec" data-l="en"><summary><span class="spec-h">Details</span><span class="spec-peek">beam 28 · 2-gram KN · α 0.35 · β 1.8</span></summary><dl><div><dt>Search</dt><dd>CTC prefix beam search, 28 hypotheses (24 live)</dd></div><div><dt>LM</dt><dd>word 2-gram, Kneser-Ney with backoff (KenLM, --prune 0 3): 180,000 words, 220,000 pairs</dd></div><div><dt>Score</dt><dd>log p<sub>CTC</sub> + 0.35 · ln p<sub>LM</sub> + 1.8 per word; out-of-lexicon words pay log₁₀ p = −10.73</dd></div><div><dt>JS</dt><dd>ctc_decoder.js, same results as the Python decoder (parity tests)</dd></div></dl></details>
         </article>
@@ -172,7 +172,7 @@
   <section id="learn" class="learn">
     <header class="story-head reveal">
       <p class="kicker"><span data-l="it">Dietro le quinte</span><span data-l="en">Behind the scenes</span></p>
-      <h2><span data-l="it">Come ha imparato Aria-STT</span><span data-l="en">How Aria-STT learned</span></h2>
+      <h2><span data-l="it">Come ha imparato Aria-stt</span><span data-l="en">How Aria-stt learned</span></h2>
       <p><span data-l="it">Da zero, in una notte, su una sola GPU noleggiata. Ecco i dati e la ricetta.</span><span data-l="en">From scratch, in one night, on a single rented GPU. Here are the data and the recipe.</span></p>
     </header>
     <div class="learn-grid">
@@ -187,8 +187,8 @@
       <article class="card learn-card reveal">
         <span class="ch-num">II</span>
         <h3><span data-l="it">Un teacher come filtro</span><span data-l="en">A teacher as a filter</span></h3>
-        <p data-l="it">I sottotitoli di YouTube e le trascrizioni del Parlamento sono spesso imprecisi. Un modello dieci volte più grande, il FastConformer italiano di NVIDIA, ha ritrascritto ogni clip: con un CER oltre il 15% rispetto al sottotitolo, la clip veniva scartata. Il teacher ha solo pulito i dati: niente distillazione, nessun suo peso dentro Aria-STT.</p>
-        <p data-l="en">YouTube subtitles and Parliament transcripts are often inaccurate. A model ten times bigger, NVIDIA’s Italian FastConformer, re-transcribed every clip: with a CER above 15% against the subtitle, the clip was dropped. The teacher only cleaned the data: no distillation, none of its weights inside Aria-STT.</p>
+        <p data-l="it">I sottotitoli di YouTube e le trascrizioni del Parlamento sono spesso imprecisi. Un modello dieci volte più grande, il FastConformer italiano di NVIDIA, ha ritrascritto ogni clip: con un CER oltre il 15% rispetto al sottotitolo, la clip veniva scartata. Il teacher ha solo pulito i dati: niente distillazione, nessun suo peso dentro Aria-stt.</p>
+        <p data-l="en">YouTube subtitles and Parliament transcripts are often inaccurate. A model ten times bigger, NVIDIA’s Italian FastConformer, re-transcribed every clip: with a CER above 15% against the subtitle, the clip was dropped. The teacher only cleaned the data: no distillation, none of its weights inside Aria-stt.</p>
         <details class="spec" data-l="it"><summary><span class="spec-h">Dettagli</span><span class="spec-peek">FastConformer NVIDIA · CER > 15%</span></summary><dl><div><dt>Teacher</dt><dd>nvidia/stt_it_fastconformer_hybrid_large_pc</dd></div><div><dt>Filtro</dt><dd>CER fra il maestro e il sottotitolo > 15% → clip scartata</dd></div></dl></details>
         <details class="spec" data-l="en"><summary><span class="spec-h">Details</span><span class="spec-peek">NVIDIA FastConformer · CER > 15%</span></summary><dl><div><dt>Teacher</dt><dd>nvidia/stt_it_fastconformer_hybrid_large_pc</dd></div><div><dt>Filter</dt><dd>CER between teacher and subtitle > 15% → clip dropped</dd></div></dl></details>
       </article>
@@ -217,9 +217,9 @@
     <header class="story-head reveal">
       <p class="kicker"><span data-l="it">Laboratorio</span><span data-l="en">Lab</span></p>
       <h2><span data-l="it">Mettilo alla prova</span><span data-l="en">Put it to the test</span></h2>
-      <p><span data-l="it">Otto registrazioni del test set, mai viste in training, o un tuo file. Qui Aria-STT usa il modello offline, a contesto pieno, e confronta l’output con il riferimento.</span><span data-l="en">Eight recordings from the test set, never seen in training, or a file of yours. Here Aria-STT uses the offline model, with full context, and compares the output with the reference.</span></p>
+      <p><span data-l="it">Otto registrazioni del test set, mai viste in training, o un tuo file. Qui Aria-stt usa il modello offline, a contesto pieno, e confronta l’output con il riferimento.</span><span data-l="en">Eight recordings from the test set, never seen in training, or a file of yours. Here Aria-stt uses the offline model, with full context, and compares the output with the reference.</span></p>
     </header>
-    <section id="lab-card" class="card lab-card reveal" data-it-attr='{"aria-label": "Prova Aria-STT"}' data-en-attr='{"aria-label": "Try Aria-STT"}'>
+    <section id="lab-card" class="card lab-card reveal" data-it-attr='{"aria-label": "Prova Aria-stt"}' data-en-attr='{"aria-label": "Try Aria-stt"}'>
       <div class="examples-head">
         <h3 class="lab-title"><span data-l="it">Registrazioni da provare</span><span data-l="en">Recordings to try</span></h3>
         <div class="file-pick">
@@ -237,7 +237,7 @@
   </section>
 
   <!-- FINALE: the numbers -->
-  <section class="finale" data-it-attr='{"aria-label": "Aria-STT in numeri"}' data-en-attr='{"aria-label": "Aria-STT in numbers"}'>
+  <section class="finale" data-it-attr='{"aria-label": "Aria-stt in numeri"}' data-en-attr='{"aria-label": "Aria-stt in numbers"}'>
     <h2 class="finale-title reveal"><span data-l="it">Tutto qui, nel tuo browser.</span><span data-l="en">All of it, in your browser.</span></h2>
     <div class="finale-grid">
       <div class="stat reveal"><span class="stat-num" data-count="11.5" data-decimals="1">11,5</span><span class="stat-unit"><span data-l="it">milioni</span><span data-l="en">million</span></span><span class="stat-label"><span data-l="it">di parametri, un decimo del teacher</span><span data-l="en">parameters, a tenth of the teacher</span></span></div>

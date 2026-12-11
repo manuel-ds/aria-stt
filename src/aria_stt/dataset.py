@@ -1,4 +1,4 @@
-"""Dataset preparation, manifest I/O, length-bucketed batching, and DataLoader for Aria-STT.
+"""Dataset preparation, manifest I/O, length-bucketed batching, and DataLoader for Aria-stt.
 
 CLI commands (`uv run python -m aria_stt.dataset <cmd>`):
   download      Stream public Italian Parquet datasets from Hugging Face into DATA/audio/*.flac + manifest.jsonl
@@ -474,7 +474,7 @@ def download_sources(
 
 
 def import_local(src_dir: Path, out_dir: Path, source_name: str = "local") -> list[dict]:
-    """Imports a local Aria-style folder (`manifest.jsonl` + `clip/<id>.wav`) into Aria-STT format."""
+    """Imports a local Aria-style folder (`manifest.jsonl` + `clip/<id>.wav`) into Aria-stt format."""
     out_dir.mkdir(parents=True, exist_ok=True)
     audio_dir = out_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)

@@ -1,5 +1,5 @@
 // "Il viaggio di una frase", backwards: the twin of Aria's story. A sticky stage shows one recording
-// (an example, or the last thing you said) going through Aria-STT, one chapter at a time; each scene
+// (an example, or the last thing you said) going through Aria-stt, one chapter at a time; each scene
 // advances with the scroll (progress 0 → 1 inside its chapter) and, while the audio plays, follows it.
 //
 //   wave     the sound: 16,000 numbers a second, and a 20 ms close-up
@@ -223,7 +223,7 @@ export class Story {
     const d = this.data;
     this.dom.innerHTML = "";
     if (!d) {
-      this.dom.append(el("p", "stage-wait", L("Un attimo: Aria-STT sta ascoltando un esempio…", "One moment: Aria-STT is listening to an example…")));
+      this.dom.append(el("p", "stage-wait", L("Un attimo: Aria-stt sta ascoltando un esempio…", "One moment: Aria-stt is listening to an example…")));
       return;
     }
     if (this.scene !== "words") return;

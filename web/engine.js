@@ -1,5 +1,5 @@
 /**
- * Aria-STT in the browser: the same ONNX networks as the `aria-stt` command, run by onnxruntime-web.
+ * Aria-stt in the browser: the same ONNX networks as the `aria-stt` command, run by onnxruntime-web.
  *
  *   model_int8.onnx         whole recordings, full context; also returns the phoneme draft (every 40 ms)
  *   model_stream_int8.onnx  live audio: 480 ms chunks + 160 ms lookahead, fixed-size caches

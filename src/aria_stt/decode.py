@@ -11,7 +11,7 @@ from aria_stt.text import Tokenizer
 
 
 def pyctc_labels(tokenizer: Tokenizer) -> list[str]:
-    """Converts Aria-STT's tokenizer into the label list expected by `pyctcdecode`.
+    """Converts Aria-stt's tokenizer into the label list expected by `pyctcdecode`.
 
     `pyctcdecode` expects `""` at blank index 0 and SentencePiece `▁`-prefixed subword labels
     for BPE vocabularies so word boundaries align with a word-level KenLM n-gram model.

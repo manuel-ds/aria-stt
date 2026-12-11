@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency local HTTP server for the Aria-STT 100%-browser Web Demo.
+"""Zero-dependency local HTTP server for the Aria-stt 100%-browser Web Demo.
 
 Routes:
   /                  -> web/ static files (index.html, app.js, engine.js, mel.js, examples/, ...)
@@ -133,7 +133,7 @@ def make_handler(model_dir: Path):
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Serve Aria-STT 100%-browser Web Demo")
+    p = argparse.ArgumentParser(description="Serve Aria-stt 100%-browser Web Demo")
     p.add_argument("--model-dir", type=Path, default=REPO_ROOT / "runs" / "v2_emformer")
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
@@ -143,7 +143,7 @@ def main() -> None:
     manifest = _build_model_manifest(model_dir)
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(model_dir))
-    print(f"Aria-STT Web Demo -> http://{args.host}:{args.port}")
+    print(f"Aria-stt Web Demo -> http://{args.host}:{args.port}")
     print(f"  Model dir : {model_dir}")
     print(f"  Offline   : {manifest['offline_onnx']} ({manifest['offline_mb']} MB)")
     print(f"  Streaming : {manifest['stream_onnx']} ({manifest['stream_mb']} MB)")

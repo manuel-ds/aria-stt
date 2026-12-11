@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end Runpod script for Aria-STT v2 (~1,250-1,300h clean Italian, trained FROM SCRATCH):
+# End-to-end Runpod script for Aria-stt v2 (~1,250-1,300h clean Italian, trained FROM SCRATCH):
 #   - Dual-Speed 40ms/80ms FastConformer (11.5M, BPE 1024, Aria MIT phonemes @ L4, InterCTC @ L8)
 #   - Causal ConvModule + Exact Emformer Right-Context Cloning (R=2 = 160ms, C=6 = 480ms -> 640ms O(1) streaming!)
 #   - LogMelSpectrogram(pad_mode="constant") matching StreamingLogMel bit-for-bit
@@ -74,7 +74,7 @@ if [[ ! -f "${DATA_DIR}/tokenizer.json" || ! -f "${DATA_DIR}/mel_stats.json" ]];
 fi
 "${PY[@]}" -m aria_stt.dataset summary --data "${DATA_DIR}"
 
-echo "==> [Stage 2c / GPU] Training Aria-STT v2 FROM SCRATCH (${EPOCHS} epochs, Emformer R=2, NO CR-CTC) -> ${RUN_DIR}"
+echo "==> [Stage 2c / GPU] Training Aria-stt v2 FROM SCRATCH (${EPOCHS} epochs, Emformer R=2, NO CR-CTC) -> ${RUN_DIR}"
 "${PY[@]}" -m aria_stt.train \
     --data "${DATA_DIR}" \
     --out "${RUN_DIR}" \

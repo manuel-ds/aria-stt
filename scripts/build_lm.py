@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build Aria-STT v2 Italian KenLM language models (Light, Max) and Browser 2-gram lexicon.
+"""Build Aria-stt v2 Italian KenLM language models (Light, Max) and Browser 2-gram lexicon.
 
-Exact reproducible recipe used for Aria-STT v2:
+Exact reproducible recipe used for Aria-stt v2:
   1. Corpus (~200M Italian words, strictly zero test-set leakage):
      - Clean `train` transcripts from `manifest.jsonl` (repeated 3x for spoken domain weighting)
      - 300,000 Italian Wikipedia articles (`wikimedia/wikipedia`, `20231101.it`) normalized with
@@ -211,13 +211,13 @@ def _run_build_binary(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Build Aria-STT v2 Italian KenLM 4-gram and Browser 2-gram LMs.")
+    p = argparse.ArgumentParser(description="Build Aria-stt v2 Italian KenLM 4-gram and Browser 2-gram LMs.")
     p.add_argument("--out", type=Path, required=True, help="Output directory (e.g. runs/v2_emformer)")
     p.add_argument(
         "--manifest",
         type=Path,
         default=None,
-        help="Optional Aria-STT manifest.jsonl (uses clean train split only, repeated --train-repeat times)",
+        help="Optional Aria-stt manifest.jsonl (uses clean train split only, repeated --train-repeat times)",
     )
     p.add_argument("--train-repeat", type=int, default=3, help="Oversampling factor for clean train transcripts")
     p.add_argument("--wiki-articles", type=int, default=300_000, help="Italian Wikipedia articles to stream")

@@ -50,6 +50,8 @@ AUDIO_EXTS = {
     ".webm", ".mkv", ".mov", ".aif", ".aiff", ".wma", ".amr", ".3gp",
 }  # fmt: skip
 LEVEL_BARS = "▁▂▃▄▅▆▇█"
+PIP_LM = "pip install 'aria-stt[lm]'"
+UV_LM = "uv tool install 'aria-stt[lm]'"
 
 
 class CliError(Exception):
@@ -95,9 +97,9 @@ def _lm_choice(requested: str | None, ui: Console) -> str:
         hint = (
             "KenLM doesn't install on Windows: for light and max, use WSL"
             if sys.platform == "win32"
-            else "Install it with: pip install 'aria-stt[lm]'  (or: uv tool install 'aria-stt[lm]')"
+            else f"Install it with: {PIP_LM}  (or: {UV_LM})"
         )
-        ui.print(f"  [yellow]The {lm} language model needs KenLM[/], which isn't installed: using 2gram.\n  [dim]{hint}[/]")
+        ui.print(f"  [yellow]The {lm} language model needs KenLM[/], which isn't installed: using 2gram.\n  [dim]{escape(hint)}[/]")
         return "2gram"
     if prof is None and not Path(lm).exists():
         raise CliError(f"--lm must be one of {', '.join(LM_PROFILES)} or an existing file, got {lm!r}")
@@ -117,6 +119,20 @@ def _ensure_files(store: ModelStore, names: list[str], ui: Console) -> None:
         except Exception as exc:
             raise CliError(f"couldn't download {name} from {store.repo_id}: {exc}") from exc
     ui.print("  [dim]Saved in the Hugging Face cache: next starts are instant, even offline.[/]\n")
+    if LM_PROFILES["2gram"].files[0] in missing:
+        _kenlm_tip(ui)
+
+
+def _kenlm_tip(ui: Console) -> None:
+    """Shown once, with the first download of 2gram: the more accurate 4-gram models need `aria-stt[lm]`."""
+    from aria_stt.ctc import kenlm_available
+
+    if sys.platform == "win32" or kenlm_available():
+        return
+    ui.print(
+        "  [dim]Tip: for fewer mistakes, add the 4-gram language models (light, max):[/]\n"
+        f"  {escape(PIP_LM)}  [dim](or: {escape(UV_LM)})[/]\n"
+    )
 
 
 def _needed_files(lm: str, acoustic: str) -> list[str]:
@@ -348,7 +364,7 @@ def cmd_live(args: argparse.Namespace) -> int:
     rec = LiveRecognizer(model, decoder, pause_sec=args.pause_sec, max_utt_sec=args.max_utt_sec, agc=not args.no_agc)
     mic = _open_microphone(args.device, ui)
     ui.print(
-        f"\n  [bold {ACCENT}]Aria-STT live[/] · {escape(mic.name)} · language model: {_lm_label(lm)}"
+        f"\n  [bold {ACCENT}]Aria-stt live[/] · {escape(mic.name)} · language model: {_lm_label(lm)}"
         + ("" if plain else "\n")
     )
     try:
@@ -529,7 +545,7 @@ def cmd_models(args: argparse.Namespace) -> int:
     def mark(names: tuple[str, ...] | list[str]) -> Text:
         return Text("✓ ready", style="green") if not store.missing(list(names)) else Text("not downloaded", style="dim")
 
-    ui.print(f"\n  [bold {ACCENT}]Aria-STT models[/] [dim]· from {escape(store.source)}[/]\n")
+    ui.print(f"\n  [bold {ACCENT}]Aria-stt models[/] [dim]· from {escape(store.source)}[/]\n")
     ac = Table(box=None, padding=(0, 2), pad_edge=False, header_style="bold")
     ac.add_column("Acoustic model")
     ac.add_column("used for")
@@ -615,7 +631,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         webbrowser.open(SPACE_URL)
         return 0
     url = f"http://127.0.0.1:{args.port}"
-    ui.print(f"\n  [bold {ACCENT}]Aria-STT web demo[/] · {url}  [dim](Ctrl+C to stop)[/]\n")
+    ui.print(f"\n  [bold {ACCENT}]Aria-stt web demo[/] · {url}  [dim](Ctrl+C to stop)[/]\n")
     threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     try:
         subprocess.run(
@@ -633,7 +649,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 
 def _welcome() -> None:
     ui = Console(highlight=False)
-    ui.print(f"\n  [bold {ACCENT}]Aria-STT[/] · Italian speech to text, on your device  [dim]v{_version()}[/]")
+    ui.print(f"\n  [bold {ACCENT}]Aria-stt[/] · Italian speech to text, on your device  [dim]v{_version()}[/]")
     ui.print("  [dim]12 MB model · your voice never leaves your computer[/]\n")
     rows = [
         ("aria-stt", "interactive mode (in a terminal)"),

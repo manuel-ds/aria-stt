@@ -88,10 +88,10 @@ const BENCH = [
   { name: "whisper-base", mb: "~75", live: false, fleurs: [15.3], minds: [28.7], speed: "13" },
   { name: "Vosk small 0.22", mb: "91", live: true, fleurs: [9.8], minds: [20.7], speed: "13" },
   { name: "whisper-small", mb: "~245", live: false, fleurs: [7.2], minds: [19.4], speed: "5" },
-  { name: "Aria-STT", note: ["senza modello di lingua", "no language model"], aria: true, gap: true, mb: "12", live: true, fleurs: [13.0], minds: [20.2], speed: "167" },
-  { name: "Aria-STT + 2-gram", note: ["questa pagina", "this page"], aria: true, here: true, mb: "15", live: true, fleurs: [9.3, 10.8], minds: [17.9, 21.5], speed: "102–160" },
-  { name: "Aria-STT + light", note: ["dal terminale", "from the terminal"], aria: true, mb: "68", live: true, fleurs: [7.3, 8.4], minds: [16.2, 19.3], speed: "109–168" },
-  { name: "Aria-STT + max", note: ["dal terminale", "from the terminal"], aria: true, mb: "352", live: true, fleurs: [6.9, 7.9], minds: [16.2, 19.0], speed: "103–155" },
+  { name: "Aria-stt", note: ["senza modello di lingua", "no language model"], aria: true, gap: true, mb: "12", live: true, fleurs: [13.0], minds: [20.2], speed: "167" },
+  { name: "Aria-stt + 2-gram", note: ["questa pagina", "this page"], aria: true, here: true, mb: "15", live: true, fleurs: [9.3, 10.8], minds: [17.9, 21.5], speed: "102–160" },
+  { name: "Aria-stt + light", note: ["dal terminale", "from the terminal"], aria: true, mb: "68", live: true, fleurs: [7.3, 8.4], minds: [16.2, 19.3], speed: "109–168" },
+  { name: "Aria-stt + max", note: ["dal terminale", "from the terminal"], aria: true, mb: "352", live: true, fleurs: [6.9, 7.9], minds: [16.2, 19.0], speed: "103–155" },
 ];
 
 function renderBench() {
@@ -129,7 +129,7 @@ function setStatus(s) {
   let text = "";
   if (s.kind === "loading") {
     const mb = s.mb ? ` (${num(s.mb, 0)} MB, ${t("una volta sola", "only once")})` : "";
-    text = t(`Caricamento di Aria-STT${mb}… ${s.pct}%`, `Loading Aria-STT${mb}… ${s.pct}%`);
+    text = t(`Caricamento di Aria-stt${mb}… ${s.pct}%`, `Loading Aria-stt${mb}… ${s.pct}%`);
   } else if (s.kind === "ready") {
     text = t("Pronto · tutto nel tuo browser, nessun server", "Ready · all in your browser, no server");
   } else if (s.kind === "listening") {
@@ -608,7 +608,7 @@ function renderLabResult() {
     return;
   }
   if (s.busy) {
-    box.innerHTML = `<div class="res-busy"><span class="pulse"></span> ${t("Aria-STT sta ascoltando…", "Aria-STT is listening…")}</div>`;
+    box.innerHTML = `<div class="res-busy"><span class="pulse"></span> ${t("Aria-stt sta ascoltando…", "Aria-stt is listening…")}</div>`;
     return;
   }
   if (s.error) {
@@ -638,10 +638,10 @@ function renderLabResult() {
   if (ref) {
     const rw = wordsOf(ref), a = alignWords(rw, hyp);
     errors = { n: a.errors, of: rw.length };
-    box.append(tag(t("Aria-STT ha scritto", "Aria-STT wrote")), para("res-text", hyp, a.hypBad, "bad"));
+    box.append(tag(t("Aria-stt ha scritto", "Aria-stt wrote")), para("res-text", hyp, a.hypBad, "bad"));
     box.append(tag(t("Riferimento", "Reference")), para("res-text res-ref", rw, a.refBad, "miss"));
   } else {
-    box.append(tag(t("Aria-STT ha scritto", "Aria-STT wrote")), para("res-text", hyp));
+    box.append(tag(t("Aria-stt ha scritto", "Aria-stt wrote")), para("res-text", hyp));
   }
   if (s.fullSec > MAX_FILE_SEC) {
     const c = document.createElement("p");
@@ -754,7 +754,7 @@ async function boot() {
     });
   } catch (err) {
     console.error(err);
-    setStatus({ kind: "error", text: () => t(`Aria-STT non si è caricato: ${err.message}`, `Aria-STT failed to load: ${err.message}`) });
+    setStatus({ kind: "error", text: () => t(`Aria-stt non si è caricato: ${err.message}`, `Aria-stt failed to load: ${err.message}`) });
     return;
   }
   ready = true;

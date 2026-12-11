@@ -1,4 +1,4 @@
-"""Training loop for Aria-STT (FastConformer + Self-Conditioned InterCTC).
+"""Training loop for Aria-stt (FastConformer + Self-Conditioned InterCTC).
 
 Usage:
     uv run python -m aria_stt.train --data data/pilot --out runs/pilot_v0 --epochs 40
@@ -262,7 +262,7 @@ def train(args: argparse.Namespace) -> Path:
         )
     )
     print(
-        f"Aria-STT | device={device} bf16={use_bf16} | params={count_parameters(model):,} | "
+        f"Aria-stt | device={device} bf16={use_bf16} | params={count_parameters(model):,} | "
         f"dual_speed={cfg.dual_speed} cr_ctc={args.cr_ctc_weight}{stream_note} | "
         f"train={len(train_ds)} clips ({sum(train_ds.durations) / 3600:.2f} h) | "
         f"val={len(val_ds)} clips | epochs={args.epochs} (~{total_steps} steps)"
@@ -443,7 +443,7 @@ def train(args: argparse.Namespace) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m aria_stt.train", description="Train Aria-STT.")
+    p = argparse.ArgumentParser(prog="python -m aria_stt.train", description="Train Aria-stt.")
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--val-split", type=str, default="validation")
